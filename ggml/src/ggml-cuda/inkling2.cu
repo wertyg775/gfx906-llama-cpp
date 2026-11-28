@@ -4,6 +4,13 @@
 // lanes that share one output row in the up kernel
 static constexpr int INKLING2_CTRL_UP_LANES = 8;
 
+// keep a loaded value live here, so the scheduler cannot sink its load to the first use (AMD only)
+#if defined(GGML_USE_HIP)
+#define INKLING2_PIN(x) asm volatile("" : "+v"(x))
+#else
+#define INKLING2_PIN(x) ((void) 0)
+#endif
+
 // load v values starting at p as float; v > 1 loads 16-byte chunks, p must be 16-byte aligned
 template <int v, typename T>
 static __device__ __forceinline__ void inkling2_load(const T * p, float * dst) {
@@ -205,7 +212,7 @@ static __global__ void __launch_bounds__(256) inkling2_ctrl_down_rows(const inkl
             for (int ti = 0; ti < NT; ++ti) {
 #pragma unroll
                 for (int q = 0; q < v; ++q) {
-                    asm volatile("" : "+v"(xv[ti][q]));
+                    INKLING2_PIN(xv[ti][q]);
                 }
             }
 #pragma unroll
@@ -948,14 +955,14 @@ static __device__ __forceinline__ void inkling2_conv_block_nt(const inkling2_con
     // the empty asm uses every loaded value here, so the scheduler cannot sink the loads to their uses
 #pragma unroll
     for (int k = 0; k < K - 1 + NT; ++k) {
-        asm volatile("" : "+v"(x[k]));
+        INKLING2_PIN(x[k]);
     }
 #pragma unroll
     for (int i = 0; i < NT; ++i) {
-        asm volatile("" : "+v"(res[i]));
+        INKLING2_PIN(res[i]);
 #pragma unroll
         for (int lag = 0; lag < K; ++lag) {
-            asm volatile("" : "+v"(taps[i][lag]));
+            INKLING2_PIN(taps[i][lag]);
         }
     }
 
