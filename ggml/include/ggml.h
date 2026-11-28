@@ -423,6 +423,7 @@ extern "C" {
         GGML_OP_INKLING2_SITU,
         GGML_OP_INKLING2_PROJ,
         GGML_OP_INKLING2_ATTN,
+        GGML_OP_ARGMAX_VAL,
 
         GGML_OP_UNARY,
 
@@ -900,6 +901,14 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // argmax of each row of a F32 matrix with its value: F32 [2*n_shards, ne1], columns 0, 1 = (max, first index of the max).
+    // A meta backend with a split along ne0 runs it per shard: shard j writes its pair to columns 2j, 2j + 1,
+    // with the index counted from the start of the row. Without a split only columns 0, 1 are written.
+    GGML_API struct ggml_tensor * ggml_argmax_val(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   n_shards);
 
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(

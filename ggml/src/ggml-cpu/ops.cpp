@@ -1595,6 +1595,36 @@ void ggml_compute_forward_mean(
     }
 }
 
+// ggml_compute_forward_argmax_val
+
+void ggml_compute_forward_argmax_val(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src0->nb[0] == sizeof(float));
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const int64_t ne00   = src0->ne[0];
+    const int64_t ne01   = src0->ne[1];
+    const int32_t offset = ggml_get_op_params_i32(dst, 0);
+
+    for (int64_t i1 = 0; i1 < ne01; i1++) {
+        const float * x = (const float *) ((const char *) src0->data + i1*src0->nb[1]);
+        int64_t best = 0;
+        for (int64_t i0 = 1; i0 < ne00; i0++) {
+            if (x[i0] > x[best]) {
+                best = i0;
+            }
+        }
+        float * y = (float *) ((char *) dst->data + i1*dst->nb[1]);
+        y[0] = x[best];
+        y[1] = (float) (best + offset);
+    }
+}
+
 // ggml_compute_forward_argmax
 
 static void ggml_compute_forward_argmax_f32(

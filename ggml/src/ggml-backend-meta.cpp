@@ -1085,6 +1085,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_COUNT_EQUAL: {
                 split_state = handle_per_row(src_ss);
             } break;
+            case GGML_OP_ARGMAX_VAL: {
+                // rows split along axis 0: each device writes the (max, index) pair of its shard
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                    GGML_ASSERT(src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1);
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        split_state.ne[j] = 2;
+                    }
+                    preserve_ne = true; // 2 values per shard, whatever the shard sizes
+                } else {
+                    split_state = handle_per_row(src_ss);
+                }
+            } break;
             case GGML_OP_REPEAT:
             case GGML_OP_REPEAT_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
@@ -1445,6 +1458,16 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
         t_ij->flags = tensor->flags;
         memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
+        if (tensor->op == GGML_OP_ARGMAX_VAL && split_dim == GGML_BACKEND_SPLIT_AXIS_0) {
+            // the index of shard j starts after the columns of the shards before it
+            const ggml_backend_meta_split_state ss_src = ggml_backend_meta_get_split_state(stc, tensor->src[0], /*assume_sync =*/ true);
+            GGML_ASSERT(ss_src.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss_src.n_segments == 1);
+            int64_t offset = 0;
+            for (size_t jj = 0; jj < j; jj++) {
+                offset += ss_src.ne[jj];
+            }
+            ggml_set_op_params_i32(t_ij, 0, (int32_t) offset);
+        }
         if (tensor->op == GGML_OP_INKLING2_CONV && split_dim == GGML_BACKEND_SPLIT_AXIS_0 && tensor->src[5] != nullptr) {
             const int32_t offset = ggml_get_op_params_i32(tensor, 1);
             if (offset > 0) {

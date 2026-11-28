@@ -609,6 +609,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+bool common_sampler_argmax_only(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->greedy_fast && gsmpl->greedy_ban.empty();
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
@@ -724,16 +728,21 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // greedy fast path: argmax over the raw logits instead of building and filtering all candidates
     if (gsmpl->greedy_fast && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
-        const float * logits = llama_get_logits_ith(ctx, idx);
+        // the argmax computed on the device (llama_set_output_argmax), else over the host logits
+        float         best_logit = 0.0f;
+        int32_t       best       = llama_get_argmax_ith(ctx, idx, &best_logit);
+        const float * logits     = best == LLAMA_TOKEN_NULL ? llama_get_logits_ith(ctx, idx) : nullptr;
         if (logits != nullptr) {
             const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-            const int32_t best = common_argmax_first(logits, n_vocab);
-            if (std::find(gsmpl->greedy_ban.begin(), gsmpl->greedy_ban.end(), best) == gsmpl->greedy_ban.end()) {
-                gsmpl->cur.resize(1);
-                gsmpl->cur[0] = llama_token_data{best, logits[best], 1.0f};
-                cur_p = { gsmpl->cur.data(), 1, 0, true };
-                return best;
-            }
+            best       = common_argmax_first(logits, n_vocab);
+            best_logit = logits[best];
+        }
+        if (best != LLAMA_TOKEN_NULL &&
+                std::find(gsmpl->greedy_ban.begin(), gsmpl->greedy_ban.end(), best) == gsmpl->greedy_ban.end()) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{best, best_logit, 1.0f};
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best;
         }
     }
 

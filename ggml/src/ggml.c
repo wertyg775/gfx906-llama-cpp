@@ -1107,6 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "INKLING2_SITU",
     "INKLING2_PROJ",
     "INKLING2_ATTN",
+    "ARGMAX_VAL",
 
     "UNARY",
 
@@ -1126,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1230,6 +1231,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "inkling2_situ(gate, up)",
     "inkling2_proj(x, ws, norm)",
     "inkling2_attn(q, k, v, table, r, sinks, rel_pos, mask, gate)",
+    "argmax_val(x)",
 
     "unary(x)",
 
@@ -1249,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2554,6 +2556,26 @@ struct ggml_tensor * ggml_argmax(
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, a->ne[1]);
 
     result->op     = GGML_OP_ARGMAX;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_argmax_val
+
+struct ggml_tensor * ggml_argmax_val(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n_shards) {
+    GGML_ASSERT(ggml_is_matrix(a) && a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[0] <= (1 << 24)); // the index is stored exactly as a float
+    GGML_ASSERT(n_shards >= 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_shards, a->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, 0);
+
+    result->op     = GGML_OP_ARGMAX_VAL;
     result->src[0] = a;
 
     return result;

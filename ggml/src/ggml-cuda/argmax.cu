@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 
 #include "argmax.cuh"
@@ -249,4 +250,70 @@ void ggml_cuda_argmax_add(ggml_backend_cuda_context & ctx, const ggml_tensor * a
     argmax_f32_stage1<true><<<dim3(n_blocks, nrows), 256, 0, stream>>>(a_d, b_d, tmp_val.get(), tmp_idx.get(), ne00, sa1, sb1, n_blocks);
     const int t2 = std::min<int>(256, ((n_blocks + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE);
     argmax_f32_stage2<<<dim3(nrows), t2, 0, stream>>>(tmp_val.get(), tmp_idx.get(), dst_d, n_blocks);
+}
+
+// one block per row: (max, first index of the max + offset), as a scalar loop with a strict '>'
+static __global__ void argmax_val_f32(const float * __restrict__ x, float * __restrict__ dst, const int64_t ncols, const int64_t sx1,
+        const int64_t sd1, const int32_t offset) {
+    const int64_t row  = blockIdx.x;
+    const float * rowx = x + row * sx1;
+
+    // each thread starts from its own first column, so all -inf rows still give a valid first index
+    float maxval = threadIdx.x < ncols ? rowx[threadIdx.x] : -INFINITY;
+    int   argmax = threadIdx.x < ncols ? (int) threadIdx.x : INT_MAX;
+    for (int64_t col = threadIdx.x + blockDim.x; col < ncols; col += blockDim.x) {
+        const float val = rowx[col];
+        if (val > maxval) {
+            maxval = val;
+            argmax = (int) col;
+        }
+    }
+
+    auto merge = [&](const float val, const int col) {
+        if (val > maxval || (val == maxval && col < argmax)) {
+            maxval = val;
+            argmax = col;
+        }
+    };
+#pragma unroll
+    for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+        merge(ggml_cuda_shfl_xor(maxval, off, WARP_SIZE), ggml_cuda_shfl_xor(argmax, off, WARP_SIZE));
+    }
+
+    constexpr int max_warps = 1024 / WARP_SIZE;
+    __shared__ float shared_maxval[max_warps];
+    __shared__ int   shared_argmax[max_warps];
+    const int n_warps = blockDim.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    if (lane_id == 0) {
+        shared_maxval[warp_id] = maxval;
+        shared_argmax[warp_id] = argmax;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        maxval = lane_id < n_warps ? shared_maxval[lane_id] : -INFINITY;
+        argmax = lane_id < n_warps ? shared_argmax[lane_id] : INT_MAX;
+#pragma unroll
+        for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+            merge(ggml_cuda_shfl_xor(maxval, off, WARP_SIZE), ggml_cuda_shfl_xor(argmax, off, WARP_SIZE));
+        }
+        if (lane_id == 0) {
+            dst[row*sd1 + 0] = maxval;
+            dst[row*sd1 + 1] = (float) (argmax + offset);
+        }
+    }
+}
+
+void ggml_cuda_argmax_val(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && dst->ne[0] >= 2);
+
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = src0->ne[1];
+    const int     n_threads = (int) std::min<int64_t>(1024, ((ncols + WARP_SIZE - 1)/WARP_SIZE)*WARP_SIZE);
+
+    argmax_val_f32<<<nrows, n_threads, 0, ctx.stream()>>>((const float *) src0->data, (float *) dst->data, ncols,
+            src0->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), ggml_get_op_params_i32(dst, 0));
 }
