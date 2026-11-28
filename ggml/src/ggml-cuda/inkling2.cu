@@ -660,7 +660,13 @@ static __global__ void inkling2_conv_f32(
     }
 }
 
+static bool inkling2_conv_nt_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_dst, int64_t s_state_q, int64_t s_state_r);
+
 void ggml_cuda_op_inkling2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_dst, int64_t s_state_q, int64_t s_state_r) {
+    if (inkling2_conv_nt_run(ctx, dst, state_dst, s_state_q, s_state_r)) {
+        return;
+    }
+
     const ggml_tensor * cur     = dst->src[0];
     const ggml_tensor * past    = dst->src[1];
     const ggml_tensor * weight  = dst->src[2];
@@ -897,16 +903,182 @@ static __device__ __forceinline__ void inkling2_conv_block(const inkling2_conv_a
     }
 }
 
+// conv of NT <= 8 tokens of one sequence with 4 taps, as inkling2_conv_block: all loads first, then the math,
+// and one barrier for the head reductions of all tokens. The arithmetic and reduction order are the same, so the
+// results are bit-identical; the loop over tokens no longer waits for each token's loads and barriers in turn.
+static constexpr int INKLING2_CONV_NT_K = 4;
+
+template <int NT>
+static __device__ __forceinline__ void inkling2_conv_block_nt(const inkling2_conv_args & a, const int bx) {
+    constexpr int K = INKLING2_CONV_NT_K;
+
+    const int  c_raw = bx*blockDim.x + threadIdx.x;
+    const bool valid = c_raw < a.C;
+    const int  c     = valid ? c_raw : a.C - 1;
+
+    const float * xp = a.ids ? a.past + a.ids[0]*a.s_past1 + (int64_t) (a.offset + c)*(K - 1) : a.past + c*a.s_past1;
+    const float * xc = a.cur + c;
+    const float * w  = a.weight + (int64_t) c*K;
+
+    // x[0..K-2] is the past, x[K-1+i] the input of token i
+    float x[K - 1 + NT];
+    float wk[K];
+    float res[NT];
+    float taps[NT][K];
+#pragma unroll
+    for (int k = 0; k < K - 1; ++k) {
+        x[k] = xp[k*a.s_past0];
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        x[K - 1 + i] = xc[i*a.s_cur1];
+    }
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        wk[k] = w[k];
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        res[i] = a.residual ? a.residual[(int64_t) i*a.s_res1 + c] : 0.0f;
+#pragma unroll
+        for (int lag = 0; lag < K; ++lag) {
+            taps[i][lag] = a.dynamic ? a.dynamic[(int64_t) i*a.s_dyn1 + (c/a.n_cph)*K + lag] : 0.0f;
+        }
+    }
+    // the empty asm uses every loaded value here, so the scheduler cannot sink the loads to their uses
+#pragma unroll
+    for (int k = 0; k < K - 1 + NT; ++k) {
+        asm volatile("" : "+v"(x[k]));
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        asm volatile("" : "+v"(res[i]));
+#pragma unroll
+        for (int lag = 0; lag < K; ++lag) {
+            asm volatile("" : "+v"(taps[i][lag]));
+        }
+    }
+
+    float yv[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            sum += x[i + k]*wk[k];
+        }
+        if (a.dynamic) {
+#pragma unroll
+            for (int lag = 0; lag < K; ++lag) {
+                sum += x[i + K - 1 - lag]*taps[i][lag];
+            }
+        }
+        const float out = __fmul_rn(sum + x[i + K - 1], a.scale);
+        yv[i] = a.residual ? res[i] + out : out;
+    }
+
+    if (a.post != GGML_INKLING2_HEAD_POST_NONE) {
+        __shared__ float hs[NT][1024/WARP_SIZE];
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            const float ss = warp_reduce_sum(yv[i]*yv[i]);
+            if (threadIdx.x % WARP_SIZE == 0) {
+                hs[i][threadIdx.x / WARP_SIZE] = ss;
+            }
+        }
+        __syncthreads();
+        const int w0 = (threadIdx.x / a.hd)*(a.hd / WARP_SIZE);
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            float sum_h = 0.0f;
+            for (int wi = 0; wi < a.hd / WARP_SIZE; ++wi) {
+                sum_h += hs[i][w0 + wi];
+            }
+            if (a.post == GGML_INKLING2_HEAD_POST_CLIP) {
+                yv[i] = yv[i]/fmaxf(sqrtf(sum_h)*(1.0f/a.post_param) + 1e-6f/a.post_param, 1.0f);
+            } else {
+                yv[i] = yv[i]*rsqrtf(sum_h/a.hd + a.post_param);
+            }
+        }
+    }
+
+    if (valid) {
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            a.y[(int64_t) i*a.C + c] = yv[i];
+        }
+        // slot r holds the K - 1 inputs before the last r tokens; constant indices keep x in registers
+#pragma unroll
+        for (int r = 0; r <= NT; ++r) {
+            if (r < a.n_slots) {
+#pragma unroll
+                for (int k = 0; k < K - 1; ++k) {
+                    a.state[r*a.s_state_r + (int64_t) c*(K - 1) + k] = x[NT - r + k];
+                }
+            }
+        }
+    }
+}
+
+template <int NT>
+static __global__ void inkling2_conv_nt_f32(const inkling2_conv_args a) {
+    inkling2_conv_block_nt<NT>(a, blockIdx.x);
+}
+
+// whether the small-T conv can run conv a: one sequence, 1..8 tokens, 4 taps, at most NT + 1 state slots
+static bool inkling2_conv_nt_ok(const inkling2_conv_args & a, const int n_seqs) {
+    return n_seqs == 1 && a.n_st >= 1 && a.n_st <= 8 && a.K == INKLING2_CONV_NT_K && a.n_slots <= a.n_st + 1;
+}
+
+template <typename F>
+static void inkling2_conv_nt_dispatch(const int nt, F && f) {
+    switch (nt) {
+        case 1:  f(std::integral_constant<int, 1>()); break;
+        case 2:  f(std::integral_constant<int, 2>()); break;
+        case 3:  f(std::integral_constant<int, 3>()); break;
+        case 4:  f(std::integral_constant<int, 4>()); break;
+        case 5:  f(std::integral_constant<int, 5>()); break;
+        case 6:  f(std::integral_constant<int, 6>()); break;
+        case 7:  f(std::integral_constant<int, 7>()); break;
+        default: f(std::integral_constant<int, 8>()); break;
+    }
+}
+
+// runs conv dst with the small-T kernel when it can, else returns false
+static bool inkling2_conv_nt_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_dst, int64_t s_state_q, int64_t s_state_r) {
+    const ggml_tensor * ids    = dst->src[5];
+    const int           n_seqs = ids ? ids->ne[0] : dst->src[1]->ne[2];
+    const inkling2_conv_args a = inkling2_conv_make_args(dst, state_dst, s_state_q, s_state_r);
+    const int n_threads = 256;
+    if (!inkling2_conv_nt_ok(a, n_seqs) || (a.post != GGML_INKLING2_HEAD_POST_NONE && (n_threads % a.hd != 0 || a.hd % WARP_SIZE != 0))) {
+        return false;
+    }
+    inkling2_conv_nt_dispatch(a.n_st, [&](auto nt_tag) {
+        constexpr int NT = decltype(nt_tag)::value;
+        inkling2_conv_nt_f32<NT><<<(a.C + n_threads - 1)/n_threads, n_threads, 0, ctx.stream()>>>(a);
+    });
+    return true;
+}
+
+template <int NT>
 static __global__ void inkling2_conv2_clip_f32(
         const inkling2_conv_args c0, const inkling2_conv_args c1, const inkling2_clip_args cl,
         const int b0, const int b1) {
     const int bx = blockIdx.x;
     if (bx < b0) {
-        inkling2_conv_block(c0, bx);
+        if constexpr (NT > 0) {
+            inkling2_conv_block_nt<NT>(c0, bx);
+        } else {
+            inkling2_conv_block(c0, bx);
+        }
         return;
     }
     if (bx < b0 + b1) {
-        inkling2_conv_block(c1, bx - b0);
+        if constexpr (NT > 0) {
+            inkling2_conv_block_nt<NT>(c1, bx - b0);
+        } else {
+            inkling2_conv_block(c1, bx - b0);
+        }
         return;
     }
 
@@ -1218,7 +1390,15 @@ int ggml_cuda_inkling2_conv_batch_fusion(ggml_backend_cuda_context & ctx, const 
     GGML_ASSERT(a0.post == GGML_INKLING2_HEAD_POST_NONE || (n_threads % a0.hd == 0 && a0.hd % WARP_SIZE == 0));
     GGML_ASSERT(a1.post == GGML_INKLING2_HEAD_POST_NONE || (n_threads % a1.hd == 0 && a1.hd % WARP_SIZE == 0));
 
-    inkling2_conv2_clip_f32<<<dim3(b0 + b1 + b2), n_threads, 0, ctx.stream()>>>(a0, a1, cl, b0, b1);
+    // both convs have the tokens of one sequence (checked by the group)
+    if (inkling2_conv_nt_ok(a0, 1) && inkling2_conv_nt_ok(a1, 1) && a0.n_st == a1.n_st) {
+        inkling2_conv_nt_dispatch(a0.n_st, [&](auto nt_tag) {
+            constexpr int NT = decltype(nt_tag)::value;
+            inkling2_conv2_clip_f32<NT><<<dim3(b0 + b1 + b2), n_threads, 0, ctx.stream()>>>(a0, a1, cl, b0, b1);
+        });
+    } else {
+        inkling2_conv2_clip_f32<0><<<dim3(b0 + b1 + b2), n_threads, 0, ctx.stream()>>>(a0, a1, cl, b0, b1);
+    }
     return last_idx - node_idx;
 }
 
