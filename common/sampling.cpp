@@ -109,6 +109,37 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// first index of the maximum, as a scalar loop with a strict '>' (0 if x[0] is NaN):
+// 8 independent running maxima instead of one compare chain, then the first index equal to the maximum
+static int32_t common_argmax_first(const float * x, const int32_t n) {
+    if (n <= 1 || std::isnan(x[0])) {
+        return 0;
+    }
+    float m[8];
+    for (float & v : m) {
+        v = x[0];
+    }
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            m[j] = x[i + j] > m[j] ? x[i + j] : m[j];
+        }
+    }
+    for (; i < n; ++i) {
+        m[0] = x[i] > m[0] ? x[i] : m[0];
+    }
+    float mx = m[0];
+    for (int j = 1; j < 8; ++j) {
+        mx = m[j] > mx ? m[j] : mx;
+    }
+    for (i = 0; i < n; ++i) {
+        if (x[i] == mx) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -696,12 +727,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         const float * logits = llama_get_logits_ith(ctx, idx);
         if (logits != nullptr) {
             const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-            int32_t best = 0;
-            for (int32_t i = 1; i < n_vocab; ++i) {
-                if (logits[i] > logits[best]) {
-                    best = i;
-                }
-            }
+            const int32_t best = common_argmax_first(logits, n_vocab);
             if (std::find(gsmpl->greedy_ban.begin(), gsmpl->greedy_ban.end(), best) == gsmpl->greedy_ban.end()) {
                 gsmpl->cur.resize(1);
                 gsmpl->cur[0] = llama_token_data{best, logits[best], 1.0f};
