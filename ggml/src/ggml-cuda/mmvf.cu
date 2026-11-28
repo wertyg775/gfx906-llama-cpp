@@ -762,6 +762,116 @@ static __global__ void mul_mat_vec_f_bf16_vec64(
     }
 }
 
+// mul_mat_vec_f_bf16_vec64 with RPW rows per wave (rows r0 + k*nw_phys): same per-row chunk order and arithmetic,
+// so the results are bit-identical; the block shape sets how many blocks are resident per CU and how even the grid is
+template <int nw_phys, int n_cols, int RPW, int K_TILE = 1024>
+static __global__ void mul_mat_vec_f_bf16_vec64r(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, const float * __restrict__ x_bias, float * __restrict__ dst,
+        const int ncols, const int nrows, const int stride_row,
+        const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    typedef float f32x4_u __attribute__((ext_vector_type(4), aligned(4)));
+    constexpr int rpb       = RPW * nw_phys;
+    constexpr int YS_STRIDE = K_TILE + ((K_TILE >> 5) << 2);
+
+    __shared__ float ys[n_cols * YS_STRIDE];
+
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x    = fastdiv((uint32_t) sample_dst,  sample_ratio);
+
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x;
+    y   += int64_t(sample_dst)*stride_sample_y   + int64_t(channel_dst)*stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+    if (x_bias) {
+        x_bias += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+    }
+
+    const int r0 = blockIdx.x * rpb + wave;
+    // rows past the end read row 0 (loaded, never written)
+    const nv_bfloat16 * xr[RPW];
+#pragma unroll
+    for (int k = 0; k < RPW; ++k) {
+        const int r = r0 + k*nw_phys;
+        xr[k] = x + int64_t(r < nrows ? r : 0) * stride_row;
+    }
+
+    float acc[RPW][n_cols];
+#pragma unroll
+    for (int k = 0; k < RPW; ++k) {
+#pragma unroll
+        for (int col = 0; col < n_cols; ++col) {
+            acc[k][col] = 0.0f;
+        }
+    }
+
+    for (int c0 = 0; c0 < ncols; c0 += K_TILE) {
+        const int tile_len = min(K_TILE, ncols - c0);
+        const int tile_v4  = tile_len >> 2;
+#pragma unroll
+        for (int col = 0; col < n_cols; ++col) {
+            const float * yc  = y + int64_t(col) * stride_col_y + c0;
+            float       * ysc = ys + col * YS_STRIDE;
+            for (int iv = threadIdx.x; iv < tile_v4; iv += nw_phys * 64) {
+                const int i = iv << 2;
+                const f32x4_u v4 = *(const f32x4_u *) (yc + i);
+                *(float4 *) (ysc + mmvf_ys_idx(i)) = make_float4(v4.x, v4.y, v4.z, v4.w);
+            }
+        }
+        __syncthreads();
+
+        for (int c = lane * 8; c < tile_len; c += 64 * 8) {
+            int4 raw[RPW];
+#pragma unroll
+            for (int k = 0; k < RPW; ++k) {
+                raw[k] = *(const int4 *) (xr[k] + c0 + c);
+            }
+            const int yidx = mmvf_ys_idx(c);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float wf[RPW][4];
+#pragma unroll
+                for (int k = 0; k < RPW; ++k) {
+                    const nv_bfloat16 * w = (const nv_bfloat16 *) &raw[k];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        wf[k][q] = ggml_cuda_cast<float>(w[q + 4*h]);
+                    }
+                }
+#pragma unroll
+                for (int col = 0; col < n_cols; ++col) {
+                    const float4 yv = ((const float4 *) (ys + col * YS_STRIDE + yidx))[h];
+#pragma unroll
+                    for (int k = 0; k < RPW; ++k) {
+                        acc[k][col] += wf[k][0]*yv.x + wf[k][1]*yv.y + wf[k][2]*yv.z + wf[k][3]*yv.w;
+                    }
+                }
+            }
+        }
+        if (c0 + K_TILE < ncols) {
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int k = 0; k < RPW; ++k) {
+        const int   r = r0 + k*nw_phys;
+        const float b = x_bias && r < nrows ? x_bias[r] : 0.0f;
+#pragma unroll
+        for (int col = 0; col < n_cols; ++col) {
+            acc[k][col] = warp_reduce_sum<64>(acc[k][col]);
+            if (lane == 0 && r < nrows) {
+                dst[int64_t(col) * stride_col_dst + r] = acc[k][col] + b;
+            }
+        }
+    }
+}
+
 template <int n_cols>
 static void launch_mul_mat_vec_f_bf16_vec(
         const nv_bfloat16 * x, const float * y, const float * x_bias, float * dst,
@@ -772,6 +882,17 @@ static void launch_mul_mat_vec_f_bf16_vec(
         const int64_t nchannels_dst, const int64_t nsamples_or_ntokens, cudaStream_t stream) {
     if constexpr (n_cols >= 2) {
         if (nrows > 512 && nrows <= 4096 && ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64) {
+            if constexpr (n_cols == 3) {
+                // 4 waves x 3 rows: 192 blocks of 12 rows, 4 resident per CU (the 8 x 2 shape leaves 24 of 144 blocks
+                // for a second round); measured 22.0 -> 18.4 us for 2304 x 1536 at 3 columns. Worse at 4 columns.
+                constexpr int NW = 4, RPW = 3;
+                const dim3 grid_r((nrows + NW*RPW - 1)/(NW*RPW), nchannels_dst, nsamples_or_ntokens);
+                mul_mat_vec_f_bf16_vec64r<NW, n_cols, RPW, 1024><<<grid_r, NW*64, 0, stream>>>(
+                        x, y, x_bias, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio_fd,  stride_sample_x,  stride_sample_y,  stride_sample_dst);
+                return;
+            }
             constexpr int nw_phys = 8;
             constexpr int rpb     = 2 * nw_phys;
             const dim3 grid((nrows + rpb - 1)/rpb, nchannels_dst, nsamples_or_ntokens);
