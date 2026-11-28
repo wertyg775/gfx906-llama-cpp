@@ -137,57 +137,123 @@ static __global__ void inkling2_ctrl_up(const inkling2_ctrl_batch bt, const int 
     }
 }
 
-// multi-token ctrl_down (2..4 tokens): reuses each down weight load across NT tokens
-template <typename T, bool vec, int NT>
-static __global__ void inkling2_ctrl_down_multi(const inkling2_ctrl_batch bt, const int n, const int r, const int t0, const float eps) {
-    constexpr int v = vec ? 16/sizeof(T) : 1;
+// one step of a butterfly reduce-scatter over a warp: lanes with bit O set keep the upper half of the CNT values,
+// the others the lower half, and each adds its partner's copy (as warp_reduce_sum would); base tracks the first kept value
+template <int O, int CNT, int M>
+static __device__ __forceinline__ void inkling2_rs_step(float (&vals)[M], const int lane, int & base) {
+    if constexpr (CNT > 1) {
+        constexpr int hs = CNT/2;
+        // bit masks, not a ternary: the compiler turns a ternary into a dynamic register index (long select chains)
+        const int up = (lane & O) ? -1 : 0;
+#pragma unroll
+        for (int q = 0; q < hs; ++q) {
+            const int   lo   = __float_as_int(vals[q]);
+            const int   hi   = __float_as_int(vals[q + hs]);
+            const float send = __int_as_float((lo & up) | (hi & ~up));
+            const float keep = __int_as_float((hi & up) | (lo & ~up));
+            vals[q] = keep + __shfl_xor(send, O, WARP_SIZE);
+        }
+        base += (lane & O) ? hs : 0;
+    } else {
+        vals[0] += __shfl_xor(vals[0], O, WARP_SIZE);
+    }
+    if constexpr (O > 1) {
+        inkling2_rs_step<O/2, (CNT > 1 ? CNT/2 : 1)>(vals, lane, base);
+    }
+}
+
+// multi-row ctrl_down (1..8 tokens): one block computes RPB rows of g for NT tokens,
+// so it reads each activation chunk once for RPB rows (the activations are larger than the weights)
+template <typename T, bool vec, int NT, int RPB>
+static __global__ void __launch_bounds__(256) inkling2_ctrl_down_rows(const inkling2_ctrl_batch bt, const int n, const int r, const float eps) {
+    constexpr int v      = vec ? 16/sizeof(T) : 1;
+    constexpr int n_vals = 2*NT + 2*RPB*NT;
+    // n_vals rounded up to a power of 2 for the reduce-scatter
+    constexpr int M = n_vals <= 4 ? 4 : n_vals <= 8 ? 8 : n_vals <= 16 ? 16 : n_vals <= 32 ? 32 : 64;
+    static_assert(n_vals <= 64, "too many values per thread");
 
     const inkling2_ctrl_args & p = bt.a[blockIdx.z];
-    const int i = blockIdx.x;
-    const T * w = (const T *) p.down + i*p.s_down;
+    const int i0 = blockIdx.x*RPB;
 
-    float2 ss[NT];
-    float2 dot[NT];
+    // vals: ss[h][ti], then dot[h][rr][ti]; h = 0 for cur, 1 for msg; the rest is padding
+    float vals[M];
 #pragma unroll
-    for (int ti = 0; ti < NT; ++ti) {
-        ss[ti]  = make_float2(0.0f, 0.0f);
-        dot[ti] = make_float2(0.0f, 0.0f);
+    for (int q = 0; q < M; ++q) {
+        vals[q] = 0.0f;
     }
 
-    for (int k = threadIdx.x*v; k < n; k += blockDim.x*v) {
-        float wc[v];
-        float wm[v];
-        inkling2_load<v>(w + k,     wc);
-        inkling2_load<v>(w + n + k, wm);
 #pragma unroll
-        for (int ti = 0; ti < NT; ++ti) {
-            const float * c = p.cur + (t0 + ti)*p.s_cur;
-            const float * m = p.msg + (t0 + ti)*p.s_msg;
-            float xc[v];
-            float xm[v];
-            inkling2_load<v>(c + k, xc);
-            inkling2_load<v>(m + k, xm);
+    for (int h = 0; h < 2; ++h) {
+        const float * x = h ? p.msg : p.cur;
+        const int64_t s = h ? p.s_msg : p.s_cur;
+        for (int k = threadIdx.x*v; k < n; k += 256*v) {
+            // issue all loads before the math: else the compiler waits for each token's load in turn
+            float w[RPB][v];
+            float xv[NT][v];
 #pragma unroll
-            for (int q = 0; q < v; ++q) {
-                ss[ti].x  += xc[q]*xc[q];
-                ss[ti].y  += xm[q]*xm[q];
-                dot[ti].x += wc[q]*xc[q];
-                dot[ti].y += wm[q]*xm[q];
+            for (int rr = 0; rr < RPB; ++rr) {
+                // clamp the row so that the loads stay in bounds; the row is not written
+                const int i = min(i0 + rr, r - 1);
+                inkling2_load<v>((const T *) p.down + i*p.s_down + h*n + k, w[rr]);
+            }
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+                inkling2_load<v>(x + ti*s + k, xv[ti]);
+            }
+            // the empty asm uses every loaded value here, so the scheduler cannot sink the loads to their uses
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+#pragma unroll
+                for (int q = 0; q < v; ++q) {
+                    asm volatile("" : "+v"(xv[ti][q]));
+                }
+            }
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+#pragma unroll
+                for (int q = 0; q < v; ++q) {
+                    vals[h*NT + ti] += xv[ti][q]*xv[ti][q];
+#pragma unroll
+                    for (int rr = 0; rr < RPB; ++rr) {
+                        vals[2*NT + (h*RPB + rr)*NT + ti] += w[rr][q]*xv[ti][q];
+                    }
+                }
             }
         }
     }
 
-    __shared__ float2 buf_ss[32];
-    __shared__ float2 buf_dot[32];
+    // reduce-scatter in the order of block_reduce (xor offsets 16..1 in warps of WARP_SIZE, then the warp sums),
+    // so that g is bit-identical to the one-row kernels; each halving step also halves the values per lane
+    static_assert(WARP_SIZE == 32, "the reduction order assumes warps of 32");
+    const int wid  = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    int base = 0;
+    inkling2_rs_step<WARP_SIZE/2, M>(vals, lane, base);
+
+    // each lane now holds values base..base + n_left of its warp; lanes that differ in the low bits hold the same ones
+    constexpr int n_left = M > WARP_SIZE ? M/WARP_SIZE : 1;
+    __shared__ float buf[256/WARP_SIZE][M];
+    if (M >= WARP_SIZE || lane % (WARP_SIZE/M) == 0) {
 #pragma unroll
-    for (int ti = 0; ti < NT; ++ti) {
-        ss[ti]  = block_reduce<block_reduce_method::SUM>(ss[ti],  buf_ss);
-        dot[ti] = block_reduce<block_reduce_method::SUM>(dot[ti], buf_dot);
-        if (threadIdx.x == 0) {
-            p.g[(t0 + ti)*r + i] = dot[ti].x*rsqrtf(ss[ti].x/n + eps) + dot[ti].y*rsqrtf(ss[ti].y/n + eps);
+        for (int q = 0; q < n_left; ++q) {
+            buf[wid][base + q] = vals[q];
         }
-        if (ti + 1 < NT) {
-            __syncthreads();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < RPB*NT) {
+        const int rr = threadIdx.x / NT;
+        const int ti = threadIdx.x % NT;
+        if (i0 + rr < r) {
+            // the tree of a warp_reduce_sum over the 8 warp sums (lanes 8..31 add zeros)
+            auto sum8 = [&](int q) {
+                return ((buf[0][q] + buf[4][q]) + (buf[2][q] + buf[6][q])) + ((buf[1][q] + buf[5][q]) + (buf[3][q] + buf[7][q]));
+            };
+            const float ssc = sum8(ti);
+            const float ssm = sum8(NT + ti);
+            const float dc  = sum8(2*NT + rr*NT + ti);
+            const float dm  = sum8(2*NT + (RPB + rr)*NT + ti);
+            p.g[ti*r + i0 + rr] = dc*rsqrtf(ssc/n + eps) + dm*rsqrtf(ssm/n + eps);
         }
     }
 }
@@ -248,29 +314,32 @@ static void inkling2_ctrl_run(ggml_backend_cuda_context & ctx, ggml_tensor * con
 
     cudaStream_t stream = ctx.stream();
 
-    if (nt >= 2 && nt <= 8) {
-        auto launch_down = [&](auto tag, auto nt_tag, int t0) {
+    if (nt <= 8) {
+        // two rows per block: half the activation reads of one row per block, and still 96 blocks per op
+        constexpr int RPB = 2;
+        auto launch_down = [&](auto tag, auto nt_tag) {
             using T = decltype(tag);
             constexpr int NT = decltype(nt_tag)::value;
-            auto kernel = vec_down ? inkling2_ctrl_down_multi<T, true, NT> : inkling2_ctrl_down_multi<T, false, NT>;
-            kernel<<<dim3(r, 1, n_ops), 256, 0, stream>>>(bt, n, r, t0, eps);
+            auto kernel = vec_down ? inkling2_ctrl_down_rows<T, true, NT, RPB> : inkling2_ctrl_down_rows<T, false, NT, RPB>;
+            kernel<<<dim3((r + RPB - 1)/RPB, 1, n_ops), 256, 0, stream>>>(bt, n, r, eps);
         };
-        for (int t0 = 0; t0 < (int) nt; t0 += 4) {
-            const int chunk = std::min(4, (int) nt - t0);
-            auto down_c = [&](auto tag) {
-                switch (chunk) {
-                    case 4: launch_down(tag, std::integral_constant<int, 4>(), t0); break;
-                    case 3: launch_down(tag, std::integral_constant<int, 3>(), t0); break;
-                    case 2: launch_down(tag, std::integral_constant<int, 2>(), t0); break;
-                    default: launch_down(tag, std::integral_constant<int, 1>(), t0); break;
-                }
-            };
-            switch (tdown) {
-                case GGML_TYPE_F32:  down_c(float());       break;
-                case GGML_TYPE_F16:  down_c(half());        break;
-                case GGML_TYPE_BF16: down_c(nv_bfloat16()); break;
-                default: GGML_ABORT("unsupported type %s", ggml_type_name(tdown));
+        auto down_c = [&](auto tag) {
+            switch (nt) {
+                case 1: launch_down(tag, std::integral_constant<int, 1>()); break;
+                case 2: launch_down(tag, std::integral_constant<int, 2>()); break;
+                case 3: launch_down(tag, std::integral_constant<int, 3>()); break;
+                case 4: launch_down(tag, std::integral_constant<int, 4>()); break;
+                case 5: launch_down(tag, std::integral_constant<int, 5>()); break;
+                case 6: launch_down(tag, std::integral_constant<int, 6>()); break;
+                case 7: launch_down(tag, std::integral_constant<int, 7>()); break;
+                default: launch_down(tag, std::integral_constant<int, 8>()); break;
             }
+        };
+        switch (tdown) {
+            case GGML_TYPE_F32:  down_c(float());       break;
+            case GGML_TYPE_F16:  down_c(half());        break;
+            case GGML_TYPE_BF16: down_c(nv_bfloat16()); break;
+            default: GGML_ABORT("unsupported type %s", ggml_type_name(tdown));
         }
         const int n_threads = 256;
         auto up_t = [&](auto tag) {
