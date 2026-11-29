@@ -12,7 +12,14 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -140,6 +147,90 @@ static int32_t common_argmax_first(const float * x, const int32_t n) {
     return 0;
 }
 
+// a few persistent threads that prepare the later rows of a speculative verify step
+struct common_prefetch_pool {
+    std::vector<std::thread>          threads;
+    std::mutex                        mtx;
+    std::condition_variable           cv;
+    std::deque<std::function<void()>> tasks;
+    bool                              stop = false;
+
+    explicit common_prefetch_pool(int n) {
+        for (int i = 0; i < n; ++i) {
+            threads.emplace_back([this] {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv.wait(lock, [this] { return stop || !tasks.empty(); });
+                        if (tasks.empty()) {
+                            return;
+                        }
+                        task = std::move(tasks.front());
+                        tasks.pop_front();
+                    }
+                    task();
+                }
+            });
+        }
+    }
+
+    ~common_prefetch_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    void push(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            tasks.push_back(std::move(task));
+        }
+        cv.notify_one();
+    }
+
+    static common_prefetch_pool & get() {
+        static common_prefetch_pool pool(4);
+        return pool;
+    }
+};
+
+// one verify row whose candidates are filled and run through the stateless head of the chain on a worker thread
+struct common_sampler_prefetch_row {
+    enum : int { IDLE = 0, QUEUED = 1, DONE = 2 };
+
+    int           idx     = -1;
+    const float * logits  = nullptr;
+    int           n_vocab = 0;
+    bool          skipped = false;
+
+    std::vector<llama_token_data> cur;
+    llama_token_data_array        cur_p = {};
+
+    // the worker's own clone of the chain: the samplers keep scratch buffers, so they cannot be shared across threads
+    llama_sampler * chain = nullptr;
+
+    std::atomic<int> state { IDLE };
+
+    ~common_sampler_prefetch_row() {
+        llama_sampler_free(chain);
+    }
+};
+
+struct common_sampler_prefetch {
+    // leading samplers of the chain whose output depends only on the row: -1 not decided yet, 0 none (prefetch off)
+    int n_head = -1;
+
+    std::atomic<bool> cancel { false };
+
+    std::vector<std::unique_ptr<common_sampler_prefetch_row>> rows;
+};
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -207,6 +298,9 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // rows of the current verify step prepared ahead on worker threads; not copied by clone/copy
+    std::unique_ptr<common_sampler_prefetch> pf;
 };
 
 std::string common_params_sampling::print() const {
@@ -651,9 +745,31 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return result;
 }
 
+// the settings of the samplers a prefetch row clones; the rows of a sampler copied from different settings are stale
+static bool common_sampler_same_head(const common_params_sampling & a, const common_params_sampling & b) {
+    auto same_bias = [](const std::vector<llama_logit_bias> & x, const std::vector<llama_logit_bias> & y) {
+        return std::equal(x.begin(), x.end(), y.begin(), y.end(), [](const llama_logit_bias & u, const llama_logit_bias & v) {
+            return u.token == v.token && u.bias == v.bias;
+        });
+    };
+    return a.samplers == b.samplers && a.mirostat == b.mirostat && a.min_keep == b.min_keep &&
+        a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.typ_p == b.typ_p &&
+        a.top_n_sigma == b.top_n_sigma && a.temp == b.temp &&
+        a.dynatemp_range == b.dynatemp_range && a.dynatemp_exponent == b.dynatemp_exponent &&
+        a.xtc_probability == b.xtc_probability && a.xtc_threshold == b.xtc_threshold &&
+        a.dry_multiplier == b.dry_multiplier && a.dry_base == b.dry_base && a.dry_penalty_last_n == b.dry_penalty_last_n &&
+        a.penalty_last_n == b.penalty_last_n && a.penalty_repeat == b.penalty_repeat &&
+        a.penalty_freq == b.penalty_freq && a.penalty_present == b.penalty_present &&
+        a.backend_sampling == b.backend_sampling && same_bias(a.logit_bias, b.logit_bias);
+}
+
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     if (!src || !dst || src == dst) {
         return;
+    }
+
+    if (dst->pf && !common_sampler_same_head(src->params, dst->params)) {
+        dst->pf.reset();
     }
 
     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
@@ -726,6 +842,215 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// number of leading chain samplers whose output is a pure function of the candidate array (no state, no random draw),
+// so they can run for a later verify row before the earlier rows are accepted; 0 if the chain does not allow it
+static int common_sampler_pure_head(const common_sampler * gsmpl) {
+    const auto & params = gsmpl->params;
+
+    if (gsmpl->grmr || gsmpl->greedy_fast || params.backend_sampling || params.mirostat != 0) {
+        return 0;
+    }
+
+    for (const auto & cnstr : params.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                break;
+            // stateful or random samplers qualify only with the settings that make their apply return at once
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_base >= 1.0f && params.dry_penalty_last_n != 0) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 &&
+                        (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    return 0;
+                }
+                break;
+            default:
+                return 0;
+        }
+    }
+
+    // [logit bias] + the samplers above + the final sampler, which draws the token
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    if (n < 2) {
+        return 0;
+    }
+
+    const char * last = llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, n - 1));
+    if (strcmp(last, "dist") != 0 && strcmp(last, "greedy") != 0) {
+        return 0;
+    }
+
+    return n - 1;
+}
+
+static bool common_sampler_prefetch_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("COMMON_SAMPLER_PREFETCH");
+        return env == nullptr || strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+// start the candidates + pure head of the chain for rows 1..n of a verify step on worker threads
+static void common_sampler_prefetch_begin(common_sampler * gsmpl, llama_context * ctx, const std::vector<int> & idxs) {
+    if (idxs.size() < 2 || !common_sampler_prefetch_enabled()) {
+        return;
+    }
+
+    if (!gsmpl->pf) {
+        gsmpl->pf = std::make_unique<common_sampler_prefetch>();
+    }
+
+    auto & pf = *gsmpl->pf;
+
+    if (pf.n_head < 0) {
+        pf.n_head = common_sampler_pure_head(gsmpl);
+    }
+
+    if (pf.n_head == 0) {
+        return;
+    }
+
+    llama_synchronize(ctx);
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+
+    pf.cancel.store(false, std::memory_order_relaxed);
+
+    for (size_t i = 1; i < idxs.size(); ++i) {
+        const int idx = idxs[i];
+
+        // rows sampled on the backend take the normal path
+        if (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+                llama_get_sampled_probs_ith (ctx, idx) != nullptr ||
+                llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+            break;
+        }
+
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits == nullptr) {
+            break;
+        }
+
+        if (pf.rows.size() < i) {
+            auto row = std::make_unique<common_sampler_prefetch_row>();
+            row->chain = llama_sampler_clone(gsmpl->chain);
+            pf.rows.push_back(std::move(row));
+        }
+
+        auto * row = pf.rows[i - 1].get();
+        GGML_ASSERT(row->state.load(std::memory_order_acquire) == common_sampler_prefetch_row::IDLE);
+
+        row->idx     = idx;
+        row->logits  = logits;
+        row->n_vocab = n_vocab;
+        row->skipped = false;
+        row->state.store(common_sampler_prefetch_row::QUEUED, std::memory_order_relaxed);
+
+        const int n_head = pf.n_head;
+        std::atomic<bool> * cancel = &pf.cancel;
+
+        common_prefetch_pool::get().push([row, n_head, cancel] {
+            // same fill as common_sampler::set_logits
+            row->cur.resize(row->n_vocab);
+            for (llama_token token_id = 0; token_id < row->n_vocab; token_id++) {
+                row->cur[token_id] = llama_token_data{token_id, row->logits[token_id], 0.0f};
+            }
+            row->cur_p = { row->cur.data(), row->cur.size(), -1, false };
+
+            // the logits are no longer read from here on, so a step that ended early only skips the chain
+            if (cancel->load(std::memory_order_acquire)) {
+                row->skipped = true;
+            } else {
+                for (int k = 0; k < n_head; ++k) {
+                    llama_sampler * smpl = llama_sampler_chain_get(row->chain, k);
+                    if (smpl->iface->apply != nullptr) {
+                        llama_sampler_apply(smpl, &row->cur_p);
+                    }
+                }
+            }
+
+            row->state.store(common_sampler_prefetch_row::DONE, std::memory_order_release);
+        });
+    }
+}
+
+// move the prefetched candidates of row idx into the sampler; false if there are none to use
+static bool common_sampler_prefetch_take(common_sampler * gsmpl, int idx) {
+    for (auto & r : gsmpl->pf->rows) {
+        auto * row = r.get();
+        if (row->idx != idx || row->state.load(std::memory_order_relaxed) == common_sampler_prefetch_row::IDLE) {
+            continue;
+        }
+
+        while (row->state.load(std::memory_order_acquire) != common_sampler_prefetch_row::DONE) {
+            std::this_thread::yield();
+        }
+
+        row->idx = -1;
+        row->state.store(common_sampler_prefetch_row::IDLE, std::memory_order_relaxed);
+
+        // the reasoning budget runs before the chain and changes the candidates only while it forces tokens
+        if (row->skipped ||
+                (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING)) {
+            return false;
+        }
+
+        const ptrdiff_t off = row->cur_p.data - row->cur.data();
+        if (off < 0 || (size_t) off + row->cur_p.size > row->cur.size()) {
+            return false;
+        }
+
+        std::swap(gsmpl->cur, row->cur);
+        gsmpl->cur_p      = row->cur_p;
+        gsmpl->cur_p.data = gsmpl->cur.data() + off;
+
+        return true;
+    }
+
+    return false;
+}
+
+// wait for the workers before the logits they read are overwritten
+static void common_sampler_prefetch_end(common_sampler * gsmpl) {
+    if (!gsmpl->pf) {
+        return;
+    }
+
+    auto & pf = *gsmpl->pf;
+
+    pf.cancel.store(true, std::memory_order_release);
+
+    for (auto & r : pf.rows) {
+        while (r->state.load(std::memory_order_acquire) == common_sampler_prefetch_row::QUEUED) {
+            std::this_thread::yield();
+        }
+        r->idx = -1;
+        r->state.store(common_sampler_prefetch_row::IDLE, std::memory_order_relaxed);
+    }
+}
+
+struct common_sampler_prefetch_guard {
+    common_sampler * gsmpl;
+
+    ~common_sampler_prefetch_guard() {
+        common_sampler_prefetch_end(gsmpl);
+    }
+};
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -757,6 +1082,21 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             cur_p = { gsmpl->cur.data(), 1, 0, true };
             return best;
         }
+    }
+
+    // a later verify row whose pure head of the chain already ran on a worker: draw the token with the rest
+    if (gsmpl->pf && common_sampler_prefetch_take(gsmpl, idx)) {
+        const int n = llama_sampler_chain_n(chain);
+        for (int k = gsmpl->pf->n_head; k < n; ++k) {
+            llama_sampler * smpl = llama_sampler_chain_get(chain, k);
+            if (smpl->iface->apply != nullptr) {
+                llama_sampler_apply(smpl, &cur_p);
+            }
+        }
+
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+        return cur_p.data[cur_p.selected].id;
     }
 
     gsmpl->set_logits(ctx, idx);
@@ -836,6 +1176,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    common_sampler_prefetch_begin(gsmpl, ctx, idxs);
+    common_sampler_prefetch_guard pf_guard { gsmpl };
+
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
     size_t i = 0;
@@ -882,6 +1225,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
+
+    common_sampler_prefetch_begin(gsmpl, ctx, idxs);
+    common_sampler_prefetch_guard pf_guard { gsmpl };
 
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
