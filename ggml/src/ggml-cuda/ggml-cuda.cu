@@ -3297,6 +3297,17 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if defined(GGML_USE_HIP)
+    // HIP copies 2D to the host with a blit kernel: 1.9 GB/s on a PCIe 3.0 x4 link vs 3.1 GB/s for 1D copies
+    if (n_copies <= 16 && size >= 64*1024) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size,
+                cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
