@@ -1548,6 +1548,7 @@ struct llama_sampler_top_p : public llama_sampler_backend {
     std::vector<llama_token_data> buf_sort;
     std::vector<llama_token_data> buf_cand;
     std::vector<float>            buf_val;
+    std::vector<float>            buf_bmax;
 };
 
 static const char * llama_sampler_top_p_name(const struct llama_sampler * smpl) {
@@ -1558,6 +1559,7 @@ static const char * llama_sampler_top_p_name(const struct llama_sampler * smpl) 
 // top-p on a large unsorted array, with the same result as the reference path below, bit for bit:
 // - the reference partial sort stops at the bucket of the 256th largest logit, so only the buckets
 //   from there up are gathered (in index order) and sorted with the same code
+// - block maxima bound the 256th largest logit and let the later scans skip whole blocks
 // - the softmax sum runs in index order like llama_sampler_softmax_impl, but skips the expf of terms
 //   below half an ulp of the running sum (adding them cannot change it)
 // returns false (cur_p untouched) when the reference path has to run: non-finite logits, or the
@@ -1576,33 +1578,64 @@ static bool llama_sampler_top_p_fast(llama_sampler_top_p * ctx, llama_token_data
     const llama_token_data * data = cur_p->data;
     const size_t n = cur_p->size;
 
-    // pass 1: the npartial-th largest logit and the max
+    // pass 1: block maxima; s becomes NaN if a logit is not finite
+    auto & bmax = ctx->buf_bmax;
+    const size_t nb = n/nblk;
+    bmax.resize(nb);
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t b = 0; b < nb; ++b) {
+        const llama_token_data * blk = data + b*nblk;
+        float m[4];
+        for (int j = 0; j < 4; ++j) {
+            m[j] = blk[j].logit;
+        }
+        for (size_t i = 0; i < nblk; i += 4) {
+            for (int j = 0; j < 4; ++j) {
+                m[j]  = std::max(m[j], blk[i + j].logit);
+                s[j] += blk[i + j].logit*0.0f;
+            }
+        }
+        bmax[b] = std::max(std::max(m[0], m[1]), std::max(m[2], m[3]));
+    }
+    for (size_t i = nb*nblk; i < n; ++i) {
+        s[0] += data[i].logit*0.0f;
+    }
+    if (!(s[0] + s[1] + s[2] + s[3] == 0.0f) || nb < 2*npartial) {
+        return false;
+    }
+
+    // the npartial-th largest block max is a lower bound of the npartial-th largest logit
     auto & val = ctx->buf_val;
     val.clear();
     float thr = -INFINITY;
-    float chk = 0.0f; // NaN if any logit is not finite
-    for (size_t i0 = 0; i0 < n; i0 += nblk) {
-        const size_t i1 = std::min(n, i0 + nblk);
-        float bm = data[i0].logit;
-        for (size_t i = i0; i < i1; ++i) {
-            bm   = std::max(bm, data[i].logit);
-            chk += data[i].logit - data[i].logit;
-        }
-        if (bm > thr) {
-            for (size_t i = i0; i < i1; ++i) {
-                if (data[i].logit > thr) {
-                    val.push_back(data[i].logit);
-                }
-            }
-            if (val.size() >= 4*npartial) {
+    for (size_t b = 0; b < nb; ++b) {
+        if (bmax[b] > thr) {
+            val.push_back(bmax[b]);
+            if (val.size() >= 2*npartial) {
                 std::nth_element(val.begin(), val.begin() + npartial - 1, val.end(), std::greater<float>());
                 val.resize(npartial);
                 thr = val[npartial - 1];
             }
         }
     }
-    if (chk != 0.0f || val.size() < npartial) {
-        return false;
+    std::nth_element(val.begin(), val.begin() + npartial - 1, val.end(), std::greater<float>());
+    const float b_np = val[npartial - 1];
+
+    // the logits >= b_np: at least npartial of them
+    val.clear();
+    for (size_t b = 0; b < nb; ++b) {
+        if (bmax[b] >= b_np) {
+            for (size_t i = b*nblk; i < (b + 1)*nblk; ++i) {
+                if (data[i].logit >= b_np) {
+                    val.push_back(data[i].logit);
+                }
+            }
+        }
+    }
+    for (size_t i = nb*nblk; i < n; ++i) {
+        if (data[i].logit >= b_np) {
+            val.push_back(data[i].logit);
+        }
     }
     std::nth_element(val.begin(), val.begin() + npartial - 1, val.end(), std::greater<float>());
     const float v_np  = val[npartial - 1];
@@ -1621,12 +1654,9 @@ static bool llama_sampler_top_p_fast(llama_sampler_top_p * ctx, llama_token_data
     cand.clear();
     float cum_sum = 0.0f;
     float d_skip  = -INFINITY; // expf(d) < half an ulp of cum_sum for d < d_skip
-    for (size_t i0 = 0; i0 < n; i0 += nblk) {
+    for (size_t i0 = 0, b = 0; i0 < n; i0 += nblk, ++b) {
         const size_t i1 = std::min(n, i0 + nblk);
-        float bm = data[i0].logit;
-        for (size_t i = i0; i < i1; ++i) {
-            bm = std::max(bm, data[i].logit);
-        }
+        const float bm = b < nb ? bmax[b] : INFINITY;
         if (bm - max_l < d_skip && bm < v_lo) {
             continue;
         }
@@ -1871,6 +1901,7 @@ struct llama_sampler * llama_sampler_init_top_p(float p, size_t min_keep) {
             /* .buf_sort = */ {},
             /* .buf_cand = */ {},
             /* .buf_val  = */ {},
+            /* .buf_bmax = */ {},
         }
     );
 }
