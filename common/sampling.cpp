@@ -621,19 +621,34 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     gsmpl->reset();
 }
 
+// copy the candidates left by the last sampling; the rest of cur is scratch space for set_logits
+static void common_sampler_copy_cur(const common_sampler * src, common_sampler * dst) {
+    if (src->cur_p.data == src->cur.data()) {
+        dst->cur.assign(src->cur.begin(), src->cur.begin() + src->cur_p.size);
+    } else {
+        dst->cur = src->cur;
+    }
+    dst->cur_p      = src->cur_p;
+    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+}
+
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
         /* .greedy_fast = */ gsmpl->greedy_fast,
         /* .greedy_ban  = */ gsmpl->greedy_ban,
     };
+
+    common_sampler_copy_cur(gsmpl, result);
+
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -650,9 +665,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    common_sampler_copy_cur(src, dst);
     dst->rng        = src->rng;
     dst->greedy_fast = src->greedy_fast;
     dst->greedy_ban  = src->greedy_ban;
