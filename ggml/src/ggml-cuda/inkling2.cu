@@ -2450,12 +2450,15 @@ static __global__ void inkling2_proj_multi_f32(const inkling2_proj_weights p, co
 
 #if defined(GGML_USE_HIP)
 // Multi-token BF16 fused projection for GCN/CDNA: fused RMSNorm, K_TILE=768 LDS (exact 3 tiles for n=2304), 4-at-a-time BF16 unpack.
-template <bool has_norm, int NT, int K_TILE = 768>
-static __global__ void __launch_bounds__(512, 2) inkling2_proj_multi_bf16_gcn(
+// NRW rows per 32-lane warp (rows r0 + warp + j*nw, p.rpb == NRW*nw): NRW = 3 makes the grid of a layer's projections
+// (~4300 rows) one round of 2 blocks per CU; every row keeps its lanes, values and arithmetic order (bit-identical).
+// (HIP: the second launch bound is waves per SIMD; NRW = 3 needs the 64-VGPR budget of 4 waves for 2 blocks per CU.)
+template <bool has_norm, int NT, int K_TILE = 768, int NRW = 2>
+static __global__ void __launch_bounds__(512, NRW == 2 ? 2 : 4) inkling2_proj_multi_bf16_gcn(
         const inkling2_proj_weights p, const int n, const int t0, const float eps) {
     typedef float f32x4_u __attribute__((ext_vector_type(4), aligned(4)));
     constexpr int nw        = 512 / WARP_SIZE;
-    constexpr int nr        = INKLING2_PROJ_ROWS_PER_BLOCK / nw;
+    constexpr int nr        = NRW;
     constexpr int XS_STRIDE = K_TILE + ((K_TILE >> 5) << 2);
 
     __shared__ float xs[NT * XS_STRIDE];
@@ -2529,6 +2532,21 @@ static __global__ void __launch_bounds__(512, 2) inkling2_proj_multi_bf16_gcn(
         acc1[ti] = 0.0f;
     }
 
+    // NRW >= 3: one base row and a uniform row stride (fewer VGPRs than a pointer per row); rows past the end of the
+    // block re-read the warp's last row (no branch per load) and are not stored
+    const int           n_rows  = r1 > row0 ? min(NRW, (r1 - row0 + nw - 1) / nw) : 0;
+    const int           j_max   = max(n_rows - 1, 0);
+    const nv_bfloat16 * wb      = w + int64_t(min(row0, r1 - 1)) * sw;
+    const int64_t       rstride = int64_t(nw) * sw;
+    float               accn[NRW][NT];
+#pragma unroll
+    for (int j = 0; j < NRW; ++j) {
+#pragma unroll
+        for (int ti = 0; ti < NT; ++ti) {
+            accn[j][ti] = 0.0f;
+        }
+    }
+
     for (int c0 = 0; c0 < n; c0 += K_TILE) {
         const int tile_len = min(K_TILE, n - c0);
         const int tile_v4  = tile_len >> 2;
@@ -2569,7 +2587,49 @@ static __global__ void __launch_bounds__(512, 2) inkling2_proj_multi_bf16_gcn(
         }
         __syncthreads();
 
-        if (nr > 1 && row1 < r1) {
+        if constexpr (NRW >= 3) {
+            for (int c = lane * 8; c < tile_len; c += WARP_SIZE * 8) {
+                int4 raw[NRW];
+#pragma unroll
+                for (int j = 0; j < NRW; ++j) {
+                    raw[j] = *(const int4 *) (wb + min(j, j_max) * rstride + c0 + c);
+                }
+                const int xidx = inkling2_proj_xs_idx(c);
+                float wf[NRW][4];
+#pragma unroll
+                for (int j = 0; j < NRW; ++j) {
+                    const nv_bfloat16 * b = (const nv_bfloat16 *) &raw[j];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        wf[j][q] = ggml_cuda_cast<float>(b[q]);
+                    }
+                }
+#pragma unroll
+                for (int ti = 0; ti < NT; ++ti) {
+                    const float4 x0 = ((const float4 *) (xs + ti * XS_STRIDE + xidx))[0];
+#pragma unroll
+                    for (int j = 0; j < NRW; ++j) {
+                        accn[j][ti] += wf[j][0]*x0.x + wf[j][1]*x0.y + wf[j][2]*x0.z + wf[j][3]*x0.w;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NRW; ++j) {
+                    const nv_bfloat16 * b = (const nv_bfloat16 *) &raw[j];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        wf[j][q] = ggml_cuda_cast<float>(b[q + 4]);
+                    }
+                }
+#pragma unroll
+                for (int ti = 0; ti < NT; ++ti) {
+                    const float4 x1 = ((const float4 *) (xs + ti * XS_STRIDE + xidx))[1];
+#pragma unroll
+                    for (int j = 0; j < NRW; ++j) {
+                        accn[j][ti] += wf[j][0]*x1.x + wf[j][1]*x1.y + wf[j][2]*x1.z + wf[j][3]*x1.w;
+                    }
+                }
+            }
+        } else if (nr > 1 && row1 < r1) {
             for (int c = lane * 8; c < tile_len; c += WARP_SIZE * 8) {
                 const int4 raw0 = *(const int4 *) (w0 + c0 + c);
                 const int4 raw1 = *(const int4 *) (w1 + c0 + c);
@@ -2634,7 +2694,18 @@ static __global__ void __launch_bounds__(512, 2) inkling2_proj_multi_bf16_gcn(
 
     const int64_t s_d1   = p.s_d1[k];
     float       * d_base = p.dst[k] + int64_t(t0) * s_d1 + p.out_off[k];
-    if (nr > 1 && row1 < r1) {
+    if constexpr (NRW >= 3) {
+#pragma unroll
+        for (int j = 0; j < NRW; ++j) {
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+                const float v = warp_reduce_sum(accn[j][ti]);
+                if (lane == 0 && r0 + warp + j * nw < r1) {
+                    d_base[int64_t(ti) * s_d1 + r0 + warp + j * nw] = v;
+                }
+            }
+        }
+    } else if (nr > 1 && row1 < r1) {
 #pragma unroll
         for (int ti = 0; ti < NT; ++ti) {
             const float v0 = warp_reduce_sum(acc0[ti]);
@@ -2654,6 +2725,7 @@ static __global__ void __launch_bounds__(512, 2) inkling2_proj_multi_bf16_gcn(
         }
     }
 }
+
 #endif // GGML_USE_HIP
 
 bool ggml_cuda_inkling2_proj_supported(const ggml_tensor * op) {
@@ -2707,6 +2779,35 @@ static void inkling2_proj_launch(ggml_backend_cuda_context & ctx, inkling2_proj_
 #if defined(GGML_USE_HIP)
         if (type == GGML_TYPE_BF16 && aligned && p.rpb == 32 &&
                 ggml_cuda_info().devices[ctx.device].warp_size == 64) {
+            // up to 3 tokens: 3 rows per warp (48 per block), so a layer's projections are one round of 2 blocks per CU
+            if (n_tokens <= 3) {
+                inkling2_proj_weights p3 = p;
+                p3.rpb = 3 * (512 / WARP_SIZE);
+                for (int i = 0; i < INKLING2_PROJ_MAX_W; ++i) {
+                    p3.blk_start[i + 1] = p3.blk_start[i] + (i < n_w ? (p3.rows[i] + p3.rpb - 1)/p3.rpb : 0);
+                }
+                const int n_blk = p3.blk_start[n_w];
+                if (n_blk <= 2 * ggml_cuda_info().devices[ctx.device].nsm) {
+                    auto go3 = [&](auto norm_tag, auto nt_tag) {
+                        constexpr bool HN = decltype(norm_tag)::value;
+                        constexpr int  NT = decltype(nt_tag)::value;
+                        inkling2_proj_multi_bf16_gcn<HN, NT, 768, 3><<<n_blk, 512, 0, ctx.stream()>>>(p3, n, 0, eps);
+                    };
+                    auto go_nt = [&](auto norm_tag) {
+                        switch (n_tokens) {
+                            case 3:  go3(norm_tag, std::integral_constant<int, 3>()); break;
+                            case 2:  go3(norm_tag, std::integral_constant<int, 2>()); break;
+                            default: go3(norm_tag, std::integral_constant<int, 1>()); break;
+                        }
+                    };
+                    if (any_norm) {
+                        go_nt(std::true_type());
+                    } else {
+                        go_nt(std::false_type());
+                    }
+                    return;
+                }
+            }
             const dim3 grid_gcn(p.blk_start[n_w], 1);
             for (int t0 = 0; t0 < (int) n_tokens; t0 += 4) {
                 const int chunk = std::min(4, (int) n_tokens - t0);
