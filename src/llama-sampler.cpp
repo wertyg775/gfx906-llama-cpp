@@ -1546,6 +1546,8 @@ struct llama_sampler_top_p : public llama_sampler_backend {
     const size_t min_keep;
 
     std::vector<llama_token_data> buf_sort;
+    std::vector<llama_token_data> buf_cand;
+    std::vector<float>            buf_val;
 };
 
 static const char * llama_sampler_top_p_name(const struct llama_sampler * smpl) {
@@ -1553,10 +1555,140 @@ static const char * llama_sampler_top_p_name(const struct llama_sampler * smpl) 
     return sctx->get_name();
 }
 
+// top-p on a large unsorted array, with the same result as the reference path below, bit for bit:
+// - the reference partial sort stops at the bucket of the 256th largest logit, so only the buckets
+//   from there up are gathered (in index order) and sorted with the same code
+// - the softmax sum runs in index order like llama_sampler_softmax_impl, but skips the expf of terms
+//   below half an ulp of the running sum (adding them cannot change it)
+// returns false (cur_p untouched) when the reference path has to run: non-finite logits, or the
+// first 256 candidates do not reach p
+static bool llama_sampler_top_p_fast(llama_sampler_top_p * ctx, llama_token_data_array * cur_p) {
+    constexpr size_t npartial = 256;
+    constexpr size_t nblk     = 16;
+
+    // same bucketing as llama_token_data_array_partial_sort
+    constexpr int   nbuckets     = 128;
+    constexpr float bucket_low   = -10.0f;
+    constexpr float bucket_high  =  10.0f;
+    constexpr float bucket_scale = nbuckets/(bucket_high - bucket_low);
+    constexpr float bucket_inter = -bucket_low * bucket_scale;
+
+    const llama_token_data * data = cur_p->data;
+    const size_t n = cur_p->size;
+
+    // pass 1: the npartial-th largest logit and the max
+    auto & val = ctx->buf_val;
+    val.clear();
+    float thr = -INFINITY;
+    float chk = 0.0f; // NaN if any logit is not finite
+    for (size_t i0 = 0; i0 < n; i0 += nblk) {
+        const size_t i1 = std::min(n, i0 + nblk);
+        float bm = data[i0].logit;
+        for (size_t i = i0; i < i1; ++i) {
+            bm   = std::max(bm, data[i].logit);
+            chk += data[i].logit - data[i].logit;
+        }
+        if (bm > thr) {
+            for (size_t i = i0; i < i1; ++i) {
+                if (data[i].logit > thr) {
+                    val.push_back(data[i].logit);
+                }
+            }
+            if (val.size() >= 4*npartial) {
+                std::nth_element(val.begin(), val.begin() + npartial - 1, val.end(), std::greater<float>());
+                val.resize(npartial);
+                thr = val[npartial - 1];
+            }
+        }
+    }
+    if (chk != 0.0f || val.size() < npartial) {
+        return false;
+    }
+    std::nth_element(val.begin(), val.begin() + npartial - 1, val.end(), std::greater<float>());
+    const float v_np  = val[npartial - 1];
+    const float max_l = *std::max_element(val.begin(), val.begin() + npartial);
+
+    int ib_cut = int(bucket_scale * v_np + bucket_inter);
+    ib_cut = std::max(0, std::min(nbuckets - 1, ib_cut));
+    if (ib_cut == 0) {
+        return false;
+    }
+    // logits below this are in a bucket < ib_cut
+    const float v_lo = (ib_cut - bucket_inter)/bucket_scale - 0.01f;
+
+    // pass 2: softmax sum and candidates
+    auto & cand = ctx->buf_cand;
+    cand.clear();
+    float cum_sum = 0.0f;
+    float d_skip  = -INFINITY; // expf(d) < half an ulp of cum_sum for d < d_skip
+    for (size_t i0 = 0; i0 < n; i0 += nblk) {
+        const size_t i1 = std::min(n, i0 + nblk);
+        float bm = data[i0].logit;
+        for (size_t i = i0; i < i1; ++i) {
+            bm = std::max(bm, data[i].logit);
+        }
+        if (bm - max_l < d_skip && bm < v_lo) {
+            continue;
+        }
+        for (size_t i = i0; i < i1; ++i) {
+            const float v = data[i].logit;
+            const float d = v - max_l;
+            if (!(d < d_skip)) {
+                cum_sum += expf(d);
+            }
+            if (v >= v_lo) {
+                int ib = int(bucket_scale * v + bucket_inter);
+                ib = std::max(0, std::min(nbuckets - 1, ib));
+                if (ib >= ib_cut) {
+                    cand.push_back(data[i]);
+                }
+            }
+        }
+        if (cum_sum > 0.0f) {
+            int e;
+            frexpf(cum_sum, &e);
+            // half an ulp of cum_sum is 2^(e - 25); the margin covers the expf error
+            d_skip = (e - 25)*0.69314718f - 0.01f;
+        }
+    }
+
+    for (auto & c : cand) {
+        c.p  = expf(c.logit - max_l);
+        c.p /= cum_sum;
+    }
+
+    llama_token_data_array cand_p = { cand.data(), cand.size(), -1, false };
+    llama_token_data_array_partial_sort(cand_p, npartial, ctx->buf_sort);
+
+    const llama_token_data * pdata = ctx->buf_sort.data();
+    float cum_p = 0.0f;
+    size_t last_idx = 0;
+    for (size_t i = 0; i < npartial; ++i) {
+        cum_p += pdata[i].p;
+        if (cum_p >= ctx->p && i + 1 >= ctx->min_keep) {
+            last_idx = i + 1;
+            break;
+        }
+    }
+    if (last_idx == 0) {
+        return false;
+    }
+
+    std::copy(pdata, pdata + last_idx, cur_p->data);
+    cur_p->sorted = true;
+    cur_p->size   = last_idx;
+
+    return true;
+}
+
 static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_top_p *) smpl->ctx;
 
     if (ctx->p >= 1.0f) {
+        return;
+    }
+
+    if (!cur_p->sorted && cur_p->size > 1024 && llama_sampler_top_p_fast(ctx, cur_p)) {
         return;
     }
 
@@ -1737,6 +1869,8 @@ struct llama_sampler * llama_sampler_init_top_p(float p, size_t min_keep) {
             /* .p        = */ p,
             /* .min_keep = */ min_keep,
             /* .buf_sort = */ {},
+            /* .buf_cand = */ {},
+            /* .buf_val  = */ {},
         }
     );
 }
