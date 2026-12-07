@@ -415,6 +415,15 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_INKLING2_CTRL,
+        GGML_OP_INKLING2_CLIP,
+        GGML_OP_INKLING2_CONV,
+        GGML_OP_INKLING2_MIX,
+        GGML_OP_INKLING2_REL_BIAS,
+        GGML_OP_INKLING2_SITU,
+        GGML_OP_INKLING2_PROJ,
+        GGML_OP_INKLING2_ATTN,
+        GGML_OP_ARGMAX_VAL,
 
         GGML_OP_UNARY,
 
@@ -892,6 +901,14 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // argmax of each row of a F32 matrix with its value: F32 [2*n_shards, ne1], columns 0, 1 = (max, first index of the max).
+    // A meta backend with a split along ne0 runs it per shard: shard j writes its pair to columns 2j, 2j + 1,
+    // with the index counted from the start of the row. Without a split only columns 0, 1 are written.
+    GGML_API struct ggml_tensor * ggml_argmax_val(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   n_shards);
 
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
@@ -2497,6 +2514,173 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // inkling2 loop controller: mix a message into a looped layer input
+    //   cur, msg: [n, n_tokens] f32, contiguous rows
+    //   down: [2n, r], gain and forget: [r, n], f32, f16 or bf16
+    //   g      = down @ concat(rms_norm(cur, eps), rms_norm(msg, eps))
+    //   result = cur - cur*tanh(forget @ g) + msg*tanh(gain @ g), [n, n_tokens] f32
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_ctrl(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * down,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            float                 eps);
+
+    // inkling2 row clip: scale each row down to an L2 norm of at most threshold, then multiply by tau
+    //   x:     [d, ne1, ne2, ne3] f32, rows contiguous
+    //   scale: [d, ne1 or 1] f32 or NULL, multiplies x before the norm
+    //   tau:   [1, 1, ne2 or 1] f32 or NULL
+    //   y      = x*scale
+    //   result = y/max(1, (|y| + eps)/threshold)*tau, contiguous
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * tau,
+            float                 threshold,
+            float                 eps);
+
+    // two clips in one op, the same tau: the result is 1D, the clipped x then the clipped x2 (same rules for x2 and scale2)
+    GGML_API struct ggml_tensor * ggml_inkling2_clip2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * scale,
+            float                 threshold,
+            struct ggml_tensor  * x2,
+            struct ggml_tensor  * scale2,
+            float                 threshold2,
+            struct ggml_tensor  * tau,
+            float                 eps);
+
+    // inkling2 causal short convolution with a residual and the new conv state
+    //   cur:     [C, T] f32, T = n_seqs*n_seq_tokens, the tokens of a sequence are adjacent
+    //   past:    [K - 1, C, n_seqs] f32, the last K - 1 inputs of each sequence,
+    //            or with ids: the states [n_state, n_cells], the past of sequence q at channel offset `offset` of cell ids[q]
+    //   weight:  [K, C] f32
+    //   dynamic: [K*H, T] f32 or NULL, per-head input-dependent taps, channel c is in head c/(C/H)
+    //   x = concat(past, cur) per sequence and channel
+    //   y[c, t] = sum_k x[t + k]*weight[k, c] + sum_lag dynamic[lag, h, t]*x[t + K - 1 - lag]
+    //   residual: [C, T] f32 or NULL, added after the scale
+    //   n_slots: number of trailing rollback states to output (1 <= n_slots <= T/n_seqs)
+    //   result:  1D, [C, T] of residual + (y + cur)*scale, then n_slots states [K - 1, C, n_seqs, n_slots]
+    //            where slot r stores the last K - 1 inputs after T/n_seqs - r tokens
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * ids,
+            int64_t               offset,
+            float                 scale,
+            int64_t               n_slots);
+
+    enum ggml_inkling2_head_post {
+        GGML_INKLING2_HEAD_POST_NONE,
+        GGML_INKLING2_HEAD_POST_CLIP,     // scale each head down to an L2 norm of at most param (as ggml_inkling2_clip, eps 1e-6)
+        GGML_INKLING2_HEAD_POST_RMS_NORM, // RMS norm of each head, eps param
+    };
+
+    // apply post to each head of head_dim channels of the output of an ggml_inkling2_conv, per token
+    GGML_API void ggml_inkling2_conv_set_head_post(
+            struct ggml_tensor           * conv,
+            enum ggml_inkling2_head_post   post,
+            int64_t                        head_dim,
+            float                          param);
+
+    // inkling2 depth mix: attention over the states [blocks, rms_norm(x, eps)] with learned queries
+    //   blocks: [n, n_blocks, T] f32 or NULL, rows contiguous
+    //   x:      [n, T] f32, rows contiguous
+    //   query:  [n, nq] f32, f16 or bf16
+    //   result[:, q, t] = sum_j softmax_j(scale*state_j.query_q)*state_j, [n, nq, T]
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * query,
+            float                 scale,
+            float                 eps);
+
+    // inkling2 relative-position attention bias, with the per-query sink logit subtracted
+    //   table:   [n_rel, n_extent] f32, f16 or bf16, the bias of distance d is table[:, d].r
+    //   r:       [n_rel, n_head, T] f32
+    //   sinks:   [n_head, T] f32
+    //   rel_pos: [n_kv, T] i32, distances in [0, n_extent], n_extent has no bias
+    //   mask:    [n_kv, T/n_stream, 1, n_stream] f32 or f16 or NULL, added last
+    //   result:  [n_kv, T/n_stream, n_head, n_stream] f32 or f16, the kq_b of ggml_soft_max_ext / flash attention
+    //   result[kv, i, h, s] = table[:, d].r[:, h, t] - sinks[h, t] + mask[kv, i, 0, s], t = s*T/n_stream + i, d = rel_pos[kv, t]
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_rel_bias(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * sinks,
+            struct ggml_tensor  * rel_pos,
+            struct ggml_tensor  * mask,
+            int64_t               n_stream,
+            enum ggml_type        dst_type);
+
+    // inkling2 SiTU activation of the expert FFN
+    //   gate, up: same shape f32, rows contiguous (views of the merged gate_up output are fine)
+    //   result = beta*tanh(gate/beta)*sigmoid(gate)*(lb > 0 ? lb*tanh(up/lb) : up), contiguous
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            float                 beta,
+            float                 lb);
+
+    // inkling2 projections of one input: the mat-vecs of n_w weights, after an optional RMS norm with a weight
+    //   x:    [n, T] f32, rows contiguous
+    //   ws:   n_w <= 8 weights [n, rows_i], all of one type: f32, f16 or bf16
+    //   norm: [n] f32 or NULL; then x is rms_norm(x, eps)*norm
+    //   result: [sum rows_i, T], the outputs of the weights one after the other
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_proj(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor ** ws,
+            int                   n_w,
+            struct ggml_tensor  * norm,
+            float                 eps);
+
+    // inkling2 attention: relative-position bias, per-query sink logit, zero sink, mask, and optional output gate
+    //   q:       [d, n_head, T] f32
+    //   k:       [d, n_head_kv, n_kv] f32, f16, bf16 or q8_0 (a KV cache view)
+    //   v:       [d, n_head_kv, n_kv] or transposed [n_kv, n_head_kv, d], same type as k
+    //   table, r, sinks: as in ggml_inkling2_rel_bias
+    //   standard mode (T == 1, mask f32/f16): rel_pos [n_kv, 1] i32, mask [n_kv, 1] f32/f16, gate [d*n_head, 1] f32
+    //   compact causal mode (mask i32): rel_pos is cell_pos [n_kv + 1] i32 (cell_pos[n_kv] = active cells),
+    //     mask is q_pos [T] i32, gate is [d*n_head, T] f32 or NULL
+    //   result:  [d*n_head, T] f32
+    //
+    GGML_API struct ggml_tensor * ggml_inkling2_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * sinks,
+            struct ggml_tensor  * rel_pos,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * gate,
+            bool                  v_trans,
+            float                 scale,
+            int32_t               n_rot_q,
+            int32_t               n_rot_v);
+
+    // optional sliding window size for compact causal ggml_inkling2_attn (0 = full attention)
+    GGML_API void ggml_inkling2_attn_set_n_swa(struct ggml_tensor * op, int32_t n_swa);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

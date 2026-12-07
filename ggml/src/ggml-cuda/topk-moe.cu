@@ -10,6 +10,8 @@ struct topk_moe_config {
     bool use_sigmoid;
     bool use_sqrt_softplus;
     bool with_norm;
+    float norm_mul; // the weight sum is max(sum*norm_mul + norm_add, clamp_val)
+    float norm_add;
     bool delayed_softmax;
     int  n_groups;
     int  n_group_used;
@@ -141,6 +143,38 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     }
     return n_experts / warp_size + 1;
 }
+
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+// 64-bit key that orders as (val_s, then smaller expert): order-preserving float bits above, ~expert below
+static __device__ __forceinline__ uint64_t topk_moe_key(float val_s, int expert) {
+    const uint32_t u  = __float_as_uint(val_s + 0.0f); // -0 -> +0: they compare equal as floats
+    const uint32_t ou = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((uint64_t) ou << 32) | (uint32_t) ~expert;
+}
+
+template <int ctrl, int row_mask>
+static __device__ __forceinline__ uint64_t topk_moe_dpp_max(const uint64_t k) {
+    const uint32_t lo  = (uint32_t) k;
+    const uint32_t hi  = (uint32_t) (k >> 32);
+    const uint32_t olo = __builtin_amdgcn_update_dpp(lo, lo, ctrl, row_mask, 0xF, false);
+    const uint32_t ohi = __builtin_amdgcn_update_dpp(hi, hi, ctrl, row_mask, 0xF, false);
+    const uint64_t o   = ((uint64_t) ohi << 32) | olo;
+    return o > k ? o : k;
+}
+
+// max over a 64-lane wave: quad perms and row mirrors give each row of 16 its max, row_bcast 15/31 carry it to lane 63
+static __device__ __forceinline__ uint64_t topk_moe_wave64_max(uint64_t k) {
+    k = topk_moe_dpp_max<0xB1,  0xF>(k); // quad_perm 1,0,3,2
+    k = topk_moe_dpp_max<0x4E,  0xF>(k); // quad_perm 2,3,0,1
+    k = topk_moe_dpp_max<0x141, 0xF>(k); // row_half_mirror
+    k = topk_moe_dpp_max<0x140, 0xF>(k); // row_mirror
+    k = topk_moe_dpp_max<0x142, 0xA>(k); // row_bcast:15
+    k = topk_moe_dpp_max<0x143, 0xC>(k); // row_bcast:31
+    const uint32_t lo = __builtin_amdgcn_readlane((int) (uint32_t) k, 63);
+    const uint32_t hi = __builtin_amdgcn_readlane((int) (uint32_t) (k >> 32), 63);
+    return ((uint64_t) hi << 32) | lo;
+}
+#endif // defined(GGML_USE_HIP) && defined(__gfx906__)
 
 /*
     This kernel does the following:
@@ -280,6 +314,17 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+            // same order as the shuffle loop below (larger val_s, then smaller expert) as one 64-bit key, reduced with
+            // DPP row ops instead of 18 dependent ds_bpermute round trips; the weight comes from the owner lane
+            {
+                const uint64_t key  = topk_moe_key(max_val_s, max_expert);
+                const uint64_t best = topk_moe_wave64_max(key);
+                const int      expert_best = (int) ~(uint32_t) best;
+                max_val    = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(max_val), expert_best & (warp_size - 1)));
+                max_expert = expert_best;
+            }
+#else
 #pragma unroll
             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
                 const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
@@ -291,6 +336,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                     max_expert = expert;
                 }
             }
+#endif // defined(GGML_USE_HIP) && defined(__gfx906__)
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 selection_wt[max_expert / warp_size] = -INFINITY;
@@ -334,7 +380,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
+        wt_sum              = max(wt_sum*config.norm_mul + config.norm_add, clamp_val);
         const float inv_sum = 1.0f / wt_sum;
 
         for (int i = 0; i < experts_per_thread; i++) {
@@ -463,7 +509,12 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const bool with_norm = clamp != nullptr;
 
     float clamp_val = -INFINITY;
-    if (clamp) {
+    float norm_mul  = 1.0f;
+    float norm_add  = 0.0f;
+    if (clamp && clamp->op == GGML_OP_SCALE) {
+        norm_mul = ggml_get_op_params_f32(clamp, 0);
+        norm_add = ggml_get_op_params_f32(clamp, 1);
+    } else if (clamp) {
         clamp_val = ggml_get_op_params_f32(clamp, 0);
     }
 
@@ -471,6 +522,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
+    config.norm_mul          = norm_mul;
+    config.norm_add          = norm_add;
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;

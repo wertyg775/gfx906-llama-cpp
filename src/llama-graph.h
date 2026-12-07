@@ -54,6 +54,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_INKLING2,
 };
 
 enum llm_ffn_op_type : int {
@@ -170,7 +171,28 @@ public:
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
+
+    // -1: unused, 0: sampled DSpark draw, 1: greedy-only DSpark draw
+    int dspark_greedy = -1;
 };
+
+// true when every DSpark block's first draft row has inv_temp <= 0 (greedy in-graph draw)
+static inline bool llama_dspark_is_greedy_batch(const llama_ubatch & ubatch, int64_t n_embd_state) {
+    if (!ubatch.embd_state || ubatch.n_seqs_unq <= 0 || ubatch.n_tokens % ubatch.n_seqs_unq != 0) {
+        return false;
+    }
+    const int64_t n_blocks     = ubatch.n_seqs_unq;
+    const int64_t block_drafts = ubatch.n_tokens / n_blocks;
+    if (block_drafts <= 1) {
+        return true;
+    }
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        if (ubatch.embd_state[((size_t) b * block_drafts + 1) * n_embd_state + 1] > 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // original batch index of each ubatch token, used as set_rows destination rows
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
@@ -807,6 +829,10 @@ public:
     // distance from the token to the cell, extent for the empty, future and more distant cells
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+    // 1D cell and query positions for compact causal prefill (avoids 2D rel_pos and mask)
+    ggml_tensor * self_cell_pos     = nullptr; // I32 [n_kv + 1], last element is active cell count
+    ggml_tensor * self_cell_pos_swa = nullptr; // I32 [n_kv_swa + 1]
+    ggml_tensor * self_q_pos        = nullptr; // I32 [n_batch]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1028,6 +1054,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_argmax      = nullptr; // [2*n_shards, n_outputs] (max, index) per logits shard, see llama_set_output_argmax
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1552,6 +1579,21 @@ struct llm_graph_context {
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
             ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il,
+                   bool   kq_b_masked = false) const; // kq_b already holds the attention mask
+
+    // inkling2: the attention of one token as one fused op, with the relative-position bias, the sink logits
+    // and the output gate; null when the fused op does not apply (then nothing is built)
+    ggml_tensor * build_attn_inkling2_fused(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,  // [n_embd_head, n_head, 1]
+            ggml_tensor * k_cur,  // [n_embd_head, n_head_kv, 1]
+            ggml_tensor * v_cur,  // [n_embd_head, n_head_kv, 1]
+            ggml_tensor * table,  // [n_rel, n_extent]
+            ggml_tensor * r,      // [n_rel, n_head, 1]
+            ggml_tensor * sinks,  // [n_head, 1]
+            ggml_tensor * gate,   // [n_embd_head*n_head, 1]
                   float   kq_scale,
                     int   il) const;
 

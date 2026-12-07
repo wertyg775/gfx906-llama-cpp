@@ -1099,6 +1099,15 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "INKLING2_CTRL",
+    "INKLING2_CLIP",
+    "INKLING2_CONV",
+    "INKLING2_MIX",
+    "INKLING2_REL_BIAS",
+    "INKLING2_SITU",
+    "INKLING2_PROJ",
+    "INKLING2_ATTN",
+    "ARGMAX_VAL",
 
     "UNARY",
 
@@ -1118,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1214,6 +1223,15 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "inkling2_ctrl(cur, msg, down, gain, forget)",
+    "inkling2_clip(x, scale, tau, x2, scale2)",
+    "inkling2_conv(cur, past, weight, dynamic, residual, ids)",
+    "inkling2_mix(x, query, blocks)",
+    "inkling2_rel_bias(table, r, sinks, rel_pos, mask)",
+    "inkling2_situ(gate, up)",
+    "inkling2_proj(x, ws, norm)",
+    "inkling2_attn(q, k, v, table, r, sinks, rel_pos, mask, gate)",
+    "argmax_val(x)",
 
     "unary(x)",
 
@@ -1233,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2538,6 +2556,26 @@ struct ggml_tensor * ggml_argmax(
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, a->ne[1]);
 
     result->op     = GGML_OP_ARGMAX;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_argmax_val
+
+struct ggml_tensor * ggml_argmax_val(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n_shards) {
+    GGML_ASSERT(ggml_is_matrix(a) && a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[0] <= (1 << 24)); // the index is stored exactly as a float
+    GGML_ASSERT(n_shards >= 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_shards, a->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, 0);
+
+    result->op     = GGML_OP_ARGMAX_VAL;
     result->src[0] = a;
 
     return result;
@@ -6570,6 +6608,389 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[3] = comb;
 
     return result;
+}
+
+// ggml_inkling2_ctrl
+
+struct ggml_tensor * ggml_inkling2_ctrl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        struct ggml_tensor  * down,
+        struct ggml_tensor  * gain,
+        struct ggml_tensor  * forget,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(msg->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(cur, msg));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float));
+
+    const int64_t n = cur->ne[0];
+    const int64_t r = down->ne[1];
+
+    GGML_ASSERT(down->ne[0] == 2*n && ggml_nrows(down) == r);
+    GGML_ASSERT(gain->ne[0] == r && gain->ne[1] == n && ggml_nrows(gain) == n);
+    GGML_ASSERT(ggml_are_same_shape(gain, forget));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, cur->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_INKLING2_CTRL;
+    result->src[0] = cur;
+    result->src[1] = msg;
+    result->src[2] = down;
+    result->src[3] = gain;
+    result->src[4] = forget;
+
+    return result;
+}
+
+// ggml_inkling2_clip
+
+static void ggml_inkling2_clip_check(struct ggml_tensor * x, struct ggml_tensor * scale, struct ggml_tensor * tau, float threshold) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float));
+    GGML_ASSERT(threshold > 0.0f);
+
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+        GGML_ASSERT(scale->ne[0] == x->ne[0] && (scale->ne[1] == 1 || scale->ne[1] == x->ne[1]) && scale->ne[2] == 1 && scale->ne[3] == 1);
+    }
+    if (tau) {
+        GGML_ASSERT(tau->type == GGML_TYPE_F32 && ggml_is_contiguous(tau));
+        GGML_ASSERT(tau->ne[0] == 1 && tau->ne[1] == 1 && (tau->ne[2] == 1 || tau->ne[2] == x->ne[2]) && tau->ne[3] == 1);
+    }
+}
+
+struct ggml_tensor * ggml_inkling2_clip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * tau,
+        float                 threshold,
+        float                 eps) {
+    ggml_inkling2_clip_check(x, scale, tau, threshold);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+
+    ggml_set_op_params_f32(result, 0, threshold);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_INKLING2_CLIP;
+    result->src[0] = x;
+    result->src[1] = scale;
+    result->src[2] = tau;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling2_clip2(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * scale,
+        float                 threshold,
+        struct ggml_tensor  * x2,
+        struct ggml_tensor  * scale2,
+        float                 threshold2,
+        struct ggml_tensor  * tau,
+        float                 eps) {
+    ggml_inkling2_clip_check(x,  scale,  tau, threshold);
+    ggml_inkling2_clip_check(x2, scale2, tau, threshold2);
+    GGML_ASSERT(!tau || x->ne[2] == x2->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x) + ggml_nelements(x2));
+
+    ggml_set_op_params_f32(result, 0, threshold);
+    ggml_set_op_params_f32(result, 1, eps);
+    ggml_set_op_params_f32(result, 2, threshold2);
+
+    result->op     = GGML_OP_INKLING2_CLIP;
+    result->src[0] = x;
+    result->src[1] = scale;
+    result->src[2] = tau;
+    result->src[3] = x2;
+    result->src[4] = scale2;
+
+    return result;
+}
+
+// ggml_inkling2_conv
+
+struct ggml_tensor * ggml_inkling2_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * ids,
+        int64_t               offset,
+        float                 scale,
+        int64_t               n_slots) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && past->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && past->nb[0] == sizeof(float) && ggml_is_contiguous(weight));
+
+    const int64_t C      = cur->ne[0];
+    const int64_t T      = cur->ne[1];
+    const int64_t K      = weight->ne[0];
+    const int64_t n_seqs = ids ? ids->ne[0] : past->ne[2];
+
+    GGML_ASSERT(K >= 2 && weight->ne[1] == C && ggml_nrows(weight) == C);
+    GGML_ASSERT(ggml_nrows(cur) == T && T % n_seqs == 0);
+    GGML_ASSERT(n_slots >= 1 && n_slots <= T/n_seqs);
+    if (ids) {
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nrows(ids) == 1);
+        GGML_ASSERT(ggml_nrows(past) == past->ne[1] && offset >= 0 && (offset + C)*(K - 1) <= past->ne[0]);
+    } else {
+        GGML_ASSERT(offset == 0 && ggml_nrows(past) == C*n_seqs && past->ne[0] == K - 1 && past->ne[1] == C);
+    }
+
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && dynamic->nb[0] == sizeof(float));
+        GGML_ASSERT(dynamic->ne[0] % K == 0 && C % (dynamic->ne[0]/K) == 0 && dynamic->ne[1] == T && ggml_nrows(dynamic) == T);
+    }
+
+    if (residual) {
+        GGML_ASSERT(residual->type == GGML_TYPE_F32 && ggml_are_same_shape(residual, cur) && residual->nb[0] == sizeof(float));
+    }
+
+    // 2D [C, T + (K - 1)*n_seqs*n_slots] keeps dim 0 = C so channel-split views stay on axis 0 for any T
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T + (K - 1)*n_seqs*n_slots);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, (int32_t) offset);
+    ggml_set_op_params_i32(result, 5, (int32_t) n_slots);
+
+    result->op     = GGML_OP_INKLING2_CONV;
+    result->src[0] = cur;
+    result->src[1] = past;
+    result->src[2] = weight;
+    result->src[3] = dynamic;
+    result->src[4] = residual;
+    result->src[5] = ids;
+
+    return result;
+}
+
+void ggml_inkling2_conv_set_head_post(
+        struct ggml_tensor           * conv,
+        enum ggml_inkling2_head_post   post,
+        int64_t                        head_dim,
+        float                          param) {
+    GGML_ASSERT(conv->op == GGML_OP_INKLING2_CONV);
+    GGML_ASSERT(head_dim > 0 && conv->src[0]->ne[0] % head_dim == 0);
+
+    ggml_set_op_params_i32(conv, 2, (int32_t) post);
+    ggml_set_op_params_i32(conv, 3, (int32_t) head_dim);
+    ggml_set_op_params_f32(conv, 4, param);
+}
+
+// ggml_inkling2_mix
+
+struct ggml_tensor * ggml_inkling2_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * query,
+        float                 scale,
+        float                 eps) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && ggml_nrows(x) == x->ne[1]);
+    GGML_ASSERT(query->ne[0] == x->ne[0] && ggml_nrows(query) == query->ne[1] && query->nb[0] == ggml_type_size(query->type));
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_F32 && blocks->nb[0] == sizeof(float));
+        GGML_ASSERT(blocks->ne[0] == x->ne[0] && blocks->ne[2] == x->ne[1] && blocks->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], query->ne[1], x->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_INKLING2_MIX;
+    result->src[0] = x;
+    result->src[1] = query;
+    result->src[2] = blocks;
+
+    return result;
+}
+
+// ggml_inkling2_rel_bias
+
+struct ggml_tensor * ggml_inkling2_rel_bias(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * sinks,
+        struct ggml_tensor  * rel_pos,
+        struct ggml_tensor  * mask,
+        int64_t               n_stream,
+        enum ggml_type        dst_type) {
+    const int64_t n_rel  = table->ne[0];
+    const int64_t n_head = r->ne[1];
+    const int64_t T      = r->ne[2];
+    const int64_t n_kv   = rel_pos->ne[0];
+
+    GGML_ASSERT(table->nb[0] == ggml_type_size(table->type) && ggml_nrows(table) == table->ne[1]);
+    GGML_ASSERT(r->type == GGML_TYPE_F32 && r->ne[0] == n_rel && r->nb[0] == sizeof(float) && r->ne[3] == 1);
+    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[0] == n_head && sinks->ne[1] == T && ggml_nrows(sinks) == T && sinks->nb[0] == sizeof(float));
+    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && rel_pos->ne[1] == T && ggml_nrows(rel_pos) == T && rel_pos->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(n_stream > 0 && T % n_stream == 0);
+    GGML_ASSERT(dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16);
+
+    if (mask) {
+        GGML_ASSERT((mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16) && mask->nb[0] == ggml_type_size(mask->type));
+        GGML_ASSERT(mask->ne[0] == n_kv && mask->ne[1] == T/n_stream && mask->ne[2] == 1 && mask->ne[3] == n_stream);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, dst_type, n_kv, T/n_stream, n_head, n_stream);
+
+    result->op     = GGML_OP_INKLING2_REL_BIAS;
+    result->src[0] = table;
+    result->src[1] = r;
+    result->src[2] = sinks;
+    result->src[3] = rel_pos;
+    result->src[4] = mask;
+
+    return result;
+}
+
+// ggml_inkling2_situ
+
+struct ggml_tensor * ggml_inkling2_situ(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        float                 beta,
+        float                 lb) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && ggml_are_same_shape(gate, up));
+    GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float));
+    GGML_ASSERT(beta > 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, gate->ne);
+
+    ggml_set_op_params_f32(result, 0, beta);
+    ggml_set_op_params_f32(result, 1, lb);
+
+    result->op     = GGML_OP_INKLING2_SITU;
+    result->src[0] = gate;
+    result->src[1] = up;
+
+    return result;
+}
+
+// ggml_inkling2_proj
+
+struct ggml_tensor * ggml_inkling2_proj(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor ** ws,
+        int                   n_w,
+        struct ggml_tensor  * norm,
+        float                 eps) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && ggml_nrows(x) == x->ne[1]);
+    GGML_ASSERT(n_w > 0 && n_w <= GGML_MAX_SRC - 2);
+
+    int64_t rows = 0;
+    for (int i = 0; i < n_w; ++i) {
+        GGML_ASSERT(ws[i]->type == ws[0]->type && ws[i]->ne[0] == x->ne[0] && ggml_nrows(ws[i]) == ws[i]->ne[1]);
+        GGML_ASSERT(ws[i]->nb[0] == ggml_type_size(ws[i]->type));
+        rows += ws[i]->ne[1];
+    }
+    if (norm) {
+        GGML_ASSERT(norm->type == GGML_TYPE_F32 && ggml_is_contiguous(norm) && ggml_nelements(norm) == x->ne[0]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows, x->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, n_w);
+
+    result->op     = GGML_OP_INKLING2_PROJ;
+    result->src[0] = x;
+    for (int i = 0; i < n_w; ++i) {
+        result->src[1 + i] = ws[i];
+    }
+    result->src[1 + n_w] = norm;
+
+    return result;
+}
+
+// ggml_inkling2_attn
+
+struct ggml_tensor * ggml_inkling2_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * sinks,
+        struct ggml_tensor  * rel_pos,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * gate,
+        bool                  v_trans,
+        float                 scale,
+        int32_t               n_rot_q,
+        int32_t               n_rot_v) {
+    const int64_t d       = q->ne[0];
+    const int64_t n_head  = q->ne[1];
+    const int64_t T       = q->ne[2];
+    const bool    compact = mask->type == GGML_TYPE_I32;
+    const int64_t n_kv    = k->ne[2];
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[3] == 1);
+    GGML_ASSERT(compact || T == 1);
+    GGML_ASSERT(k->type == v->type && k->ne[0] == d && n_head % k->ne[1] == 0 && k->nb[0] == ggml_type_size(k->type));
+    GGML_ASSERT(d % ggml_blck_size(k->type) == 0);
+    if (v_trans) {
+        GGML_ASSERT(!compact && !ggml_is_quantized(v->type));
+        GGML_ASSERT(v->ne[0] == n_kv && v->ne[1] == k->ne[1] && v->ne[2] == d && v->nb[0] == ggml_type_size(v->type));
+    } else {
+        GGML_ASSERT(v->ne[0] == d && v->ne[1] == k->ne[1] && v->ne[2] == n_kv && v->nb[0] == ggml_type_size(v->type));
+    }
+    GGML_ASSERT(r->type == GGML_TYPE_F32 && r->ne[0] == table->ne[0] && r->ne[1] == n_head && r->ne[2] == T && r->nb[0] == sizeof(float));
+    GGML_ASSERT(table->nb[0] == ggml_type_size(table->type));
+    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[0] == n_head && ggml_nelements(sinks) == n_head*T);
+    if (compact) {
+        GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && rel_pos->ne[0] == n_kv + 1 && ggml_nelements(rel_pos) == n_kv + 1);
+        GGML_ASSERT(mask->ne[0] == T && ggml_nelements(mask) == T);
+        GGML_ASSERT(!gate || (gate->type == GGML_TYPE_F32 && gate->nb[0] == sizeof(float) && gate->ne[0] == d*n_head && gate->ne[1] == T && gate->ne[2] == 1 && gate->ne[3] == 1));
+    } else {
+        GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && rel_pos->ne[0] == n_kv && ggml_nelements(rel_pos) == n_kv);
+        GGML_ASSERT((mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16) && mask->ne[0] == n_kv && ggml_nrows(mask) == 1);
+        GGML_ASSERT(gate != NULL && gate->type == GGML_TYPE_F32 && ggml_nelements(gate) == d*n_head && ggml_is_contiguous(gate));
+    }
+    GGML_ASSERT(n_rot_q == 0 || (n_rot_q > 0 && (n_rot_q & (n_rot_q - 1)) == 0 && d % n_rot_q == 0));
+    GGML_ASSERT(n_rot_v == 0 || (n_rot_v > 0 && (n_rot_v & (n_rot_v - 1)) == 0 && d % n_rot_v == 0));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*n_head, T);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, v_trans ? 1 : 0);
+    ggml_set_op_params_i32(result, 2, n_rot_q);
+    ggml_set_op_params_i32(result, 3, n_rot_v);
+
+    result->op     = GGML_OP_INKLING2_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = table;
+    result->src[4] = r;
+    result->src[5] = sinks;
+    result->src[6] = rel_pos;
+    result->src[7] = mask;
+    result->src[8] = gate;
+
+    return result;
+}
+
+void ggml_inkling2_attn_set_n_swa(struct ggml_tensor * op, int32_t n_swa) {
+    GGML_ASSERT(op->op == GGML_OP_INKLING2_ATTN);
+    GGML_ASSERT(n_swa >= 0);
+    ggml_set_op_params_i32(op, 4, n_swa);
 }
 
 // ggml_top_k_mask

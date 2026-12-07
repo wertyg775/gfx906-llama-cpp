@@ -4642,6 +4642,20 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // greedy slots without token probabilities only need the argmax of each output row:
+        // let the target reduce the logits on the device instead of copying them
+        {
+            bool argmax_only = has_output;
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                argmax_only = argmax_only && slot.smpl && common_sampler_argmax_only(slot.smpl.get()) &&
+                    slot.task && slot.task->params.sampling.n_probs == 0;
+            }
+            llama_set_output_argmax(ctx_tgt, argmax_only);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;

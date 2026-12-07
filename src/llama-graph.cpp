@@ -247,6 +247,10 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= has_rows == (h_rows != nullptr);
     res &= !has_rows || h_rows->ne[0] == params.ubatch.n_tokens;
 
+    if (dspark_greedy >= 0) {
+        res &= (dspark_greedy == 1) == llama_dspark_is_greedy_batch(params.ubatch, n_embd_state);
+    }
+
     return res;
 }
 
@@ -1417,6 +1421,18 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    if (self_cell_pos && self_cell_pos->buffer) {
+        attn_ctx->get_base()->set_input_cell_pos(self_cell_pos, ubatch);
+    }
+
+    if (self_q_pos && self_q_pos->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(self_q_pos->buffer));
+        int32_t * data = (int32_t *) self_q_pos->data;
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            data[i] = ubatch->pos[i];
+        }
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1429,6 +1445,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    if (self_cell_pos_swa && self_cell_pos_swa->buffer) {
+        attn_ctx->get_swa()->set_input_cell_pos(self_cell_pos_swa, ubatch);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1465,6 +1485,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
 
+    if (self_cell_pos && self_cell_pos->buffer) {
+        res &= self_cell_pos->ne[0] == attn_ctx->get_base()->get_n_kv() + 1;
+        res &= params.ubatch.n_seqs == 1 && !params.ubatch.is_pos_2d();
+    }
+    if (self_q_pos && self_q_pos->buffer) {
+        res &= self_q_pos->ne[0] == params.ubatch.n_tokens;
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
@@ -1474,6 +1502,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    if (self_cell_pos_swa && self_cell_pos_swa->buffer) {
+        res &= self_cell_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv() + 1;
+        res &= params.ubatch.n_seqs == 1 && !params.ubatch.is_pos_2d();
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1548,6 +1581,7 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_argmax      = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -2669,6 +2703,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     GGML_ASSERT(has_gate);
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
+
+                    if (cparams.fused_inkling2) {
+                        cur = ggml_inkling2_situ(ctx0, cur, up, beta, lb);
+                        cb(cur, "ffn_moe_situ", il);
+                        break;
+                    }
+
+                    if (arch == LLM_ARCH_INKLING2_LOOP && gate_up_exps && gate_up_exps->buffer &&
+                        !ggml_backend_buffer_is_host(gate_up_exps->buffer)) {
+                        cur = ggml_cont(ctx0, cur);
+                        up = ggml_cont(ctx0, up);
+                    }
 
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
@@ -4475,6 +4521,18 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
+    inp->self_cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + 1);
+    ggml_set_input(inp->self_cell_pos);
+    ggml_set_name(inp->self_cell_pos, "attn_inp_cell_pos");
+
+    inp->self_cell_pos_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv() + 1);
+    ggml_set_input(inp->self_cell_pos_swa);
+    ggml_set_name(inp->self_cell_pos_swa, "attn_inp_cell_pos_swa");
+
+    inp->self_q_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+    ggml_set_input(inp->self_q_pos);
+    ggml_set_name(inp->self_q_pos, "attn_inp_q_pos");
+
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
@@ -4489,7 +4547,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * kq_b,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+            bool      kq_b_masked) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4501,17 +4560,107 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(attn_mask.rows == nullptr);
 
     // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
-    ggml_tensor * kq_mask = attn_mask.raw;
-    if (kq_mask->type != GGML_TYPE_F32) {
-        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+    ggml_tensor * kq_mask = kq_b;
+    if (!kq_b_masked) {
+        kq_mask = attn_mask.raw;
+        if (kq_mask->type != GGML_TYPE_F32) {
+            kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        }
+        kq_mask = ggml_add(ctx0, kq_b, kq_mask);
     }
-    kq_mask = ggml_add(ctx0, kq_b, kq_mask);
-    if (cparams.flash_attn) {
+    if (cparams.flash_attn && kq_mask->type != GGML_TYPE_F16) {
         kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
     }
     cb(kq_mask, "kq_mask_rel_pos", il);
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
+}
+
+ggml_tensor * llm_graph_context::build_attn_inkling2_fused(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * table,
+        ggml_tensor * r,
+        ggml_tensor * sinks,
+        ggml_tensor * gate,
+            float     kq_scale,
+            int       il) const {
+    if (!cparams.fused_inkling2 || cparams.training) {
+        return nullptr;
+    }
+
+    const bool is_swa = hparams.is_swa(il);
+    const bool prefill = n_tokens > 1;
+    if (prefill && ((is_swa && hparams.swa_type != LLAMA_SWA_TYPE_STANDARD) ||
+            !cparams.causal_attn || ubatch.n_seqs != 1 || ubatch.is_pos_2d() ||
+            q_cur->ne[0] != 128 || table->type != GGML_TYPE_F32 || table->ne[0] > 16)) {
+        return nullptr;
+    }
+
+    auto * inp_attn = inp->get_attn();
+
+    const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
+    ggml_tensor * rel_pos  = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    const auto * mctx_cur = is_swa ? inp_attn->mctx->get_swa() : inp_attn->mctx->get_base();
+
+    auto * k_rot = is_swa ? inp_attn->self_k_rot_swa[il] : inp_attn->self_k_rot[il];
+    auto * v_rot = is_swa ? inp_attn->self_v_rot_swa[il] : inp_attn->self_v_rot[il];
+
+    const int32_t n_rot_q = k_rot ? (int32_t) k_rot->ne[0] : 0;
+    const int32_t n_rot_v = v_rot ? (int32_t) v_rot->ne[0] : 0;
+
+    if (mctx_cur->get_k_scale(il) || mctx_cur->get_v_scale(il) || attn_mask.rows || attn_mask.raw->ne[3] != 1 ||
+        (n_rot_q > 0 && ((n_rot_q & (n_rot_q - 1)) != 0 || q_cur->ne[0] % n_rot_q != 0)) ||
+        (n_rot_v > 0 && ((n_rot_v & (n_rot_v - 1)) != 0 || q_cur->ne[0] % n_rot_v != 0))) {
+        return nullptr;
+    }
+
+    // the views are only nodes when used, so they can be checked first
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    // a transposed V view has v->nb[1] > v->nb[2], see llama_kv_cache::get_v
+    const bool v_trans = v->nb[1] > v->nb[2];
+    if (k->type != v->type || k->ne[3] != 1 || v->ne[3] != 1) {
+        return nullptr;
+    }
+    const bool ok_type = prefill
+        ? (!v_trans && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F16))
+        : (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16 || k->type == GGML_TYPE_F32 ||
+           (k->type == GGML_TYPE_Q8_0 && !v_trans && q_cur->ne[0] % ggml_blck_size(k->type) == 0));
+    if (!ok_type) {
+        return nullptr;
+    }
+
+    if (k_rot) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+    }
+    if (v_rot) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+    }
+
+    ggml_build_forward_expand(gf, q_cur);
+
+    const auto & k_idxs = is_swa ? inp_attn->get_k_idxs_swa() : inp_attn->get_k_idxs();
+    const auto & v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+
+    ggml_tensor * cur;
+    if (prefill) {
+        ggml_tensor * cpos = is_swa ? inp->self_cell_pos_swa : inp->self_cell_pos;
+        cur = ggml_inkling2_attn(ctx0, q_cur, k, v, table, r, sinks, cpos, inp->self_q_pos, gate, false, kq_scale, n_rot_q, n_rot_v);
+        if (is_swa) {
+            ggml_inkling2_attn_set_n_swa(cur, (int32_t) hparams.n_swa);
+        }
+    } else {
+        cur = ggml_inkling2_attn(ctx0, q_cur, k, v, table, r, sinks, rel_pos, attn_mask.raw, gate, v_trans, kq_scale, n_rot_q, n_rot_v);
+    }
+    cb(cur, "kqv_out", il);
+
+    return cur;
 }
 
 void llm_graph_context::build_dense_out(

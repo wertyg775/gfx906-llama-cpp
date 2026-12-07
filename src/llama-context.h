@@ -84,6 +84,9 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    void        set_output_argmax(bool value);
+    llama_token get_argmax_ith(int32_t i, float * val);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -261,6 +264,9 @@ private:
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
 
+    // resolve ctx_other's layer_inp_dev to a local device tensor when ctx_other uses Meta
+    ggml_tensor * get_layer_inp_src() const;
+
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
 
@@ -406,6 +412,12 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // greedy outputs: the graph reduces each logits row to (max, index) per device shard, see llama_set_output_argmax
+    bool               output_argmax       = false;
+    bool               logits_skipped      = false; // the last decode copied the argmax pairs instead of the logits
+    int32_t            argmax_n_pairs      = 0;
+    std::vector<float> argmax_out;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

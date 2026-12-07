@@ -166,6 +166,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_inkling2_probe = {
+    /*.op               =*/ LLM_FUSED_OP_INKLING2,
+    /*.name             =*/ "fused Inkling 2 ops",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -345,6 +351,9 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    cparams.fused_inkling2 = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+    cparams.auto_finkling2 = cparams.fused_inkling2;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -744,6 +753,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
+
+    if (cparams.auto_finkling2) {
+        LLAMA_LOG_INFO("%s: resolving fused Inkling 2 op support:\n", func);
+        resolve(llm_fused_op_inkling2_probe, cparams.fused_inkling2);
+        cparams.auto_finkling2 = false;
+    }
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -790,6 +805,12 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    // GGML_SCHED_UPLOAD_AHEAD: 1 = smallest ring buffer, > 1 = ring buffer size in MiB
+    // with the MoE cache, the copy callback copies the cached experts from the cache (see sched_copy_experts)
+    if (const char * env = getenv("GGML_SCHED_UPLOAD_AHEAD"); env != nullptr && atoi(env) > 0) {
+        ggml_backend_sched_set_upload_ahead(sched.get(), true, (size_t) atoi(env) << 20);
+    }
 
     sched_params_cur = params;
 }
@@ -1143,6 +1164,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         if (logits.data == nullptr) {
             throw std::runtime_error("no logits");
         }
+        if (logits_skipped) {
+            throw std::runtime_error("only the argmax was output (llama_set_output_argmax)");
+        }
 
         const int64_t j = output_resolve_row(i);
         return logits.data + j*model.vocab.n_tokens();
@@ -1153,6 +1177,38 @@ float * llama_context::get_logits_ith(int32_t i) {
 #else
         return nullptr;
 #endif
+    }
+}
+
+void llama_context::set_output_argmax(bool value) {
+    output_argmax = value;
+}
+
+llama_token llama_context::get_argmax_ith(int32_t i, float * val) {
+    output_reorder();
+
+    if (!logits_skipped || argmax_n_pairs <= 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    try {
+        const int64_t j = output_resolve_row(i);
+        const float * p = argmax_out.data() + j*2*argmax_n_pairs;
+        // the shard pairs: larger max wins, then the smaller index (the first index of the row maximum)
+        float best_v = p[0];
+        float best_i = p[1];
+        for (int32_t k = 1; k < argmax_n_pairs; ++k) {
+            if (p[2*k] > best_v || (p[2*k] == best_v && p[2*k + 1] < best_i)) {
+                best_v = p[2*k];
+                best_i = p[2*k + 1];
+            }
+        }
+        if (val) {
+            *val = best_v;
+        }
+        return (llama_token) best_i;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid argmax id %d, reason: %s\n", __func__, i, err.what());
+        return LLAMA_TOKEN_NULL;
     }
 }
 
@@ -1468,13 +1524,34 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
+ggml_tensor * llama_context::get_layer_inp_src() const {
+    ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    if (src == nullptr) {
+        return nullptr;
+    }
+
+    // expose a mirrored Meta layer_inp_dev via its local shard so a single-GPU draft stays on its own device
+    if (llama_get_model(cparams.ctx_other)->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        for (const auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            if (ggml_tensor * simple = ggml_backend_meta_buffer_get_simple_tensor(src, dev)) {
+                return simple;
+            }
+        }
+        return nullptr;
+    }
+
+    return src;
+}
+
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
     if (model.arch != LLM_ARCH_DFLASH) {
         return false;
     }
 
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    const ggml_tensor * src = get_layer_inp_src();
     if (src == nullptr) {
         return false;
     }
@@ -1837,7 +1914,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    const bool argmax_match = (res->t_argmax != nullptr) ==
+        (output_argmax && res->t_logits && res->t_logits->type == GGML_TYPE_F32 && ggml_is_matrix(res->t_logits));
+    if (!graph_reuse_disable && gf_res_prev_active == res && argmax_match && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -1865,6 +1944,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        // greedy outputs: reduce the logits on the device(s), one (max, index) pair per tensor-split shard
+        if (output_argmax && res->t_logits && res->t_logits->type == GGML_TYPE_F32 && ggml_is_matrix(res->t_logits)) {
+            const int n_shards = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? (int) model.get_split_state_ud.n_devices : 1;
+            res->t_argmax = ggml_argmax_val(res->get_ctx(), res->t_logits, n_shards);
+            ggml_set_name(res->t_argmax, "result_argmax");
+            ggml_set_output(res->t_argmax);
+            ggml_build_forward_expand(gf, res->t_argmax);
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -2320,6 +2408,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     int64_t n_outputs_prev = 0;
+    logits_skipped = false;
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
@@ -2423,8 +2512,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             t_embd = res->get_embd_pooled();
         }
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // greedy outputs: copy the (max, index) pairs instead of the logits rows
+        if (res->t_argmax && n_outputs > 0) {
+            ggml_backend_t backend_am = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_argmax);
+            GGML_ASSERT(backend_am != nullptr);
+            const int64_t n_vals = res->t_argmax->ne[0];
+            if (n_outputs_prev == 0) {
+                // sized once per decode: the async copies of earlier ubatches point into it
+                argmax_n_pairs = (int32_t) (n_vals/2);
+                argmax_out.assign((size_t) n_outputs_all*n_vals, 0.0f);
+            }
+            GGML_ASSERT(n_vals == 2*argmax_n_pairs && (n_outputs_prev + n_outputs)*n_vals <= (int64_t) argmax_out.size());
+            ggml_backend_tensor_get_async(backend_am, res->t_argmax, argmax_out.data() + n_outputs_prev*n_vals, 0, n_outputs*n_vals*sizeof(float));
+            logits_skipped = true;
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            logits_skipped = false;
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2846,6 +2948,12 @@ void llama_context::output_reorder() {
             }
         }
 
+        if (logits_skipped && argmax_n_pairs > 0) {
+            for (int64_t k = 0; k < 2*argmax_n_pairs; k++) {
+                std::swap(argmax_out[i0*2*argmax_n_pairs + k], argmax_out[i1*2*argmax_n_pairs + k]);
+            }
+        }
+
         if (embd_nextn.size > 0 && cparams.embeddings_nextn_masked) {
             for (uint64_t k = 0; k < n_embd_out; k++) {
                 std::swap(embd_nextn.data[i0*n_embd_out + k], embd_nextn.data[i1*n_embd_out + k]);
@@ -3079,7 +3187,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ supports_embd_row() ? get_layer_inp_src() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
@@ -3144,6 +3252,33 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+        return true;
+    }
+
+    // upload ahead: the ids are not computed yet, so all experts are copied, the cached ones from the MoE cache
+    if (graph == nullptr) {
+        if (!lctx->moe_cache) {
+            return false;
+        }
+        const int64_t n_expert    = src->ne[2];
+        const size_t  expert_size = src->nb[2];
+        int64_t next = 0;
+        for (int64_t e = 0; e < n_expert; ) {
+            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, n_expert - 1);
+            if (n == 0) {
+                e++;
+                continue;
+            }
+            if (next < e) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            }
+            e   += n;
+            next = e;
+        }
+        if (next < n_expert) {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, ggml_nbytes(src) - next*expert_size);
+        }
+        lctx->moe_cache->warm_experts(backend, src, dst);
         return true;
     }
 
@@ -3218,6 +3353,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         first = last + 1;
+    }
+
+    if (lctx->moe_cache) {
+        lctx->moe_cache->warm_experts(backend, src, dst, &st.used);
     }
 
     return true;
@@ -4723,6 +4862,16 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+void llama_set_output_argmax(llama_context * ctx, bool value) {
+    ctx->set_output_argmax(value);
+}
+
+llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i, float * val) {
+    ctx->synchronize();
+
+    return ctx->get_argmax_ith(i, val);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

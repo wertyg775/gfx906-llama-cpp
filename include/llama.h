@@ -1199,6 +1199,12 @@ extern "C" {
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
 
+    // Greedy outputs: the graph reduces each logits row to its argmax on the device(s) and only that is copied back.
+    // While set, llama_get_logits_ith fails; read the token (and its logit) with llama_get_argmax_ith.
+    LLAMA_API void        llama_set_output_argmax(struct llama_context * ctx, bool value);
+    // the first token with the largest logit of output i, or LLAMA_TOKEN_NULL when the last decode copied logits
+    LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i, float * val);
+
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);

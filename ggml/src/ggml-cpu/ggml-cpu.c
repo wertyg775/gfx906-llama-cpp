@@ -1838,6 +1838,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_argmax(params, tensor);
             } break;
+        case GGML_OP_ARGMAX_VAL:
+            {
+                ggml_compute_forward_argmax_val(params, tensor);
+            } break;
         case GGML_OP_COUNT_EQUAL:
             {
                 ggml_compute_forward_count_equal(params, tensor);
@@ -2117,6 +2121,38 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_post(params, tensor);
             } break;
+        case GGML_OP_INKLING2_CTRL:
+            {
+                ggml_compute_forward_inkling2_ctrl(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_CLIP:
+            {
+                ggml_compute_forward_inkling2_clip(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_CONV:
+            {
+                ggml_compute_forward_inkling2_conv(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_MIX:
+            {
+                ggml_compute_forward_inkling2_mix(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_REL_BIAS:
+            {
+                ggml_compute_forward_inkling2_rel_bias(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_SITU:
+            {
+                ggml_compute_forward_inkling2_situ(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_PROJ:
+            {
+                ggml_compute_forward_inkling2_proj(params, tensor);
+            } break;
+        case GGML_OP_INKLING2_ATTN:
+            {
+                ggml_compute_forward_inkling2_attn(params, tensor);
+            } break;
         case GGML_OP_TOP_K_MASK:
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
@@ -2294,6 +2330,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
         case GGML_OP_ARGMAX:
+        case GGML_OP_ARGMAX_VAL:
             {
                 n_tasks = 1;
             } break;
@@ -2304,6 +2341,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_INKLING2_CTRL:
+        case GGML_OP_INKLING2_CLIP:
+        case GGML_OP_INKLING2_CONV:
+        case GGML_OP_INKLING2_MIX:
+        case GGML_OP_INKLING2_REL_BIAS:
+        case GGML_OP_INKLING2_SITU:
+        case GGML_OP_INKLING2_PROJ:
+        case GGML_OP_INKLING2_ATTN:
             {
                 n_tasks = n_threads;
             } break;
@@ -3046,6 +3091,35 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         GGML_ABORT("fatal error");
                     }
+                case GGML_OP_INKLING2_ATTN:
+                    {
+                        // per thread: the logits, one dequantized row, the output accumulator and rotated q
+                        cur = sizeof(float)*n_tasks*(node->src[1]->ne[2] + 3*node->src[0]->ne[0] + CACHE_LINE_SIZE_F32);
+                    } break;
+                case GGML_OP_INKLING2_PROJ:
+                    {
+                        // per thread: the normalized input and one weight row
+                        cur = sizeof(float)*n_tasks*(2*node->src[0]->ne[0] + CACHE_LINE_SIZE_F32);
+                    } break;
+                case GGML_OP_INKLING2_REL_BIAS:
+                    {
+                        // per thread: the table row of one distance as f32
+                        cur = sizeof(float)*n_tasks*(node->src[0]->ne[0] + CACHE_LINE_SIZE_F32);
+                    } break;
+                case GGML_OP_INKLING2_MIX:
+                    {
+                        // per thread: one query row, the normalized x and the softmax weights
+                        const int64_t n        = node->src[0]->ne[0];
+                        const int64_t n_states = (node->src[2] ? node->src[2]->ne[1] : 0) + 1;
+                        cur = sizeof(float)*n_tasks*(2*n + n_states + CACHE_LINE_SIZE_F32);
+                    } break;
+                case GGML_OP_INKLING2_CTRL:
+                    {
+                        // the gates [r, n_tokens], then per thread one weight row and the normalized inputs
+                        const int64_t n = node->src[0]->ne[0];
+                        const int64_t r = node->src[2]->ne[1];
+                        cur = sizeof(float)*(r*node->src[0]->ne[1] + n_tasks*(4*n + CACHE_LINE_SIZE_F32));
+                    } break;
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
                         // temp buffer for dequantizing lightning indexer keys

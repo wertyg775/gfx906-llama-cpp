@@ -77,37 +77,51 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
-    std::vector<ggml_tensor *> blocks;
+    ggml_tensor * blocks = nullptr;
+
+    // DSpark target features are indexed by layer visit, not by cache slot
+    int visit = 0;
+
     for (int il = 0; il < start; ++il) {
+        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
 
     // every pass starts from the prelude output
     auto * prelude = cur;
-    const auto prelude_blocks = blocks;
+    auto * prelude_blocks = blocks;
+    const int64_t n_prelude_blocks = blocks ? blocks->ne[1] : 0;
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
-        // the bank of the previous pass: its blocks after the first core block, and its output
-        std::vector<ggml_tensor *> bank;
-        ggml_tensor * bank_out = nullptr;
+        // the mix states of the previous pass: its blocks after the first core block (newest first), and its output
+        // the fused mix takes the blocks and the output apart, the other path stacks them once per pass
+        ggml_tensor * bank_blocks = nullptr;
+        ggml_tensor * bank_cur    = nullptr;
+        ggml_tensor * bank        = nullptr;
         if (pass > 0) {
-            bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
-            bank_out = cur;
+            const int64_t n_bank = blocks->ne[1] - n_prelude_blocks - 1;
+            bank_blocks = n_bank > 0 ? ggml_view_3d(ctx0, blocks, n_embd, n_bank, n_tokens, blocks->nb[1], blocks->nb[2], 0) : nullptr;
+            bank_cur    = cur;
+            bank        = cparams.fused_inkling2 ? nullptr : stack(bank_blocks, ggml_rms_norm(ctx0, cur, 1e-6f));
             cur = prelude;
             blocks = prelude_blocks;
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+            res->t_layer_inp[visit++] = cur;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            ggml_tensor * messages = bank ? mix_states(bank, loop.msg_query) : mix(bank_blocks, bank_cur, nullptr, loop.msg_query, ip);
+            cur = build_layer(il, ip, cur, blocks, messages, &loop);
         }
     }
 
     for (int il = end; il < m.n_phys; ++il) {
+        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
+    GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);
 }

@@ -225,6 +225,7 @@ extern "C" {
 
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    typedef bool   (*ggml_backend_comm_graph_compute_t)(void * comm_ctx, struct ggml_cgraph ** subgraphs, size_t n_subgraphs, uint64_t uid);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
@@ -339,6 +340,7 @@ extern "C" {
     // `src` is the tensor in the previous split
     // `dst` is the copy of `src` in the split
     // `graph` is the compute graph of the split
+    // with upload ahead, `graph` is NULL and `backend` is the upload backend: the copy runs before the split, so the whole weight is needed
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
@@ -389,6 +391,10 @@ extern "C" {
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
+    // Copy the weights in the host buffer type of a device to it on a second stream, ahead of the splits that read them
+    // the copy callback is not called for these weights; min_ring_size: bigger lets the copies start earlier, 0 = smallest
+    GGML_API void                 ggml_backend_sched_set_upload_ahead(ggml_backend_sched_t sched, bool enable, size_t min_ring_size);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
@@ -444,6 +450,9 @@ extern "C" {
     //       express this as a backend registry functionality instead
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
+
+    // Return the concrete simple tensor on dev for a mirrored tensor in a Meta buffer, or NULL.
+    GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
 
     //
     // Utils
